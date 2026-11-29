@@ -10,7 +10,7 @@
 
 import { VAR_KEYS } from './constants.js';
 import { getContext } from './host.js';
-import { normalizeMeta } from './layers.js';
+import { clampNoteFields, normalizeMeta } from './layers.js';
 import { buildGrams } from './util.js';
 
 /** 条目里统一的衰减字段默认值（具体稳定度由 salience 层按重要度与设置兜底）。 */
@@ -44,6 +44,37 @@ function normStage(entry) {
         text,
         retired: entry.retired === true,
         ...normSalience(entry),
+    };
+}
+
+/**
+ * 规整一条笔记：字段上限与解析层共用 clampNoteFields，缺 id 的用段号+序号补。
+ *
+ * 为什么要在这里再夹一次：变量是外部可改的（手改聊天文件、别的扩展写同名键），
+ * 读进来的东西不能默认"一定是本方写的那份"。
+ * @param {unknown} entry
+ * @param {number} [index]
+ * @returns {object|null}
+ */
+function normNote(entry, index = 0) {
+    if (!entry || typeof entry !== 'object') return null;
+    const clamped = clampNoteFields(/** @type {Record<string, any>} */ (entry));
+    const what = String(clamped.what || '').trim();
+    const clue = String(clamped.clue || '').trim();
+    if (!what && !clue) return null;
+    const from = Math.max(0, Math.trunc(num(clamped.from)));
+    const to = Math.max(from, Math.trunc(num(clamped.to)));
+    const seq = Math.max(0, Math.trunc(num(clamped.seq)));
+    return {
+        ...clamped,
+        id: String(clamped.id || '').trim() || `n${seq}-${index}`,
+        seq,
+        from,
+        to,
+        at: Math.max(0, Math.trunc(num(clamped.at, from))),
+        what,
+        clue,
+        ...normSalience(clamped),
     };
 }
 
@@ -155,7 +186,7 @@ function bucket(create) {
 
 /**
  * 读四层记忆，并把条目规整成可计算的结构。
- * @returns {{meta:ReturnType<typeof normalizeMeta>, stages:any[], archive:any[], profile:{at:number, items:any[]}}}
+ * @returns {{meta:ReturnType<typeof normalizeMeta>, stages:any[], notes:any[], archive:any[], profile:{at:number, items:any[]}}}
  */
 export function readMemory() {
     const vars = bucket(false) || {};
@@ -169,14 +200,36 @@ export function readMemory() {
     return {
         meta: normalizeMeta(vars[VAR_KEYS.meta]),
         stages,
+        notes: (Array.isArray(vars[VAR_KEYS.notes]) ? vars[VAR_KEYS.notes] : [])
+            .map(normNote)
+            .filter(Boolean),
         archive,
         profile: normProfile(vars[VAR_KEYS.profile]),
     };
 }
 
 /**
+ * 只读笔记层（宿主接线最常用的那一个）。
+ * @returns {object[]}
+ */
+export function readNotes() {
+    const vars = bucket(false) || {};
+    const list = vars[VAR_KEYS.notes];
+    return (Array.isArray(list) ? list : []).map(normNote).filter(Boolean);
+}
+
+/**
+ * 只写笔记层。守卫与 writeMemory 完全同一套：hasChat → sameChat → 防抖保存。
+ * @param {object[]} notes
+ * @returns {boolean}
+ */
+export function writeNotes(notes) {
+    return writeMemory({ notes });
+}
+
+/**
  * 写回四层记忆（只写传入的键），随后触发一次防抖保存。
- * @param {{meta?:object, stages?:any[], profile?:object, archive?:any[]}} patch
+ * @param {{meta?:object, stages?:any[], notes?:any[], profile?:object, archive?:any[]}} patch
  * @returns {boolean}
  */
 export function writeMemory(patch) {
@@ -187,6 +240,9 @@ export function writeMemory(patch) {
 
     if (patch.meta !== undefined) vars[VAR_KEYS.meta] = patch.meta;
     if (patch.stages !== undefined) vars[VAR_KEYS.stages] = patch.stages;
+    if (patch.notes !== undefined) {
+        vars[VAR_KEYS.notes] = (Array.isArray(patch.notes) ? patch.notes : []).map(normNote).filter(Boolean);
+    }
     if (patch.profile !== undefined) vars[VAR_KEYS.profile] = patch.profile;
     if (patch.archive !== undefined) vars[VAR_KEYS.archive] = patch.archive;
 

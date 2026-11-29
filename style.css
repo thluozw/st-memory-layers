@@ -95,6 +95,85 @@
     line-height: 1.5;
 }
 
+/* 记忆笔记清单（L2 逐条索引） */
+
+#stmem-drawer .stmem-notes {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    max-height: 320px;
+    overflow-y: auto;
+    font-size: 0.85em;
+    line-height: 1.45;
+    color: var(--SmartThemeBodyColor);
+}
+
+#stmem-drawer .stmem-notes-summary {
+    color: var(--SmartThemeQuoteColor);
+    font-size: 0.9em;
+    padding-bottom: 2px;
+}
+
+#stmem-drawer .stmem-note {
+    position: relative;
+    border: 1px solid var(--SmartThemeBorderColor);
+    border-radius: 5px;
+    padding: 5px 8px;
+    background: var(--SmartThemeBotMesBlurTintColor, transparent);
+}
+
+#stmem-drawer .stmem-note.is-retired {
+    opacity: 0.45;
+}
+
+#stmem-drawer .stmem-note-head {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    align-items: baseline;
+    color: var(--SmartThemeQuoteColor);
+    font-size: 0.9em;
+}
+
+#stmem-drawer .stmem-note-id {
+    font-family: var(--monoFontFamily, monospace);
+    opacity: 0.8;
+}
+
+#stmem-drawer .stmem-note-kind {
+    font-weight: 600;
+    color: var(--SmartThemeBodyColor);
+}
+
+#stmem-drawer .stmem-note-kind.stmem-note-decision { color: #4a9eff; }
+#stmem-drawer .stmem-note-kind.stmem-note-relationship { color: #e070c0; }
+#stmem-drawer .stmem-note-kind.stmem-note-clue { color: #d8a63a; }
+#stmem-drawer .stmem-note-kind.stmem-note-rule { color: #4fb96a; }
+
+#stmem-drawer .stmem-note-conf {
+    border: 1px solid currentColor;
+    border-radius: 3px;
+    padding: 0 4px;
+    font-size: 0.85em;
+    opacity: 0.75;
+}
+
+#stmem-drawer .stmem-note-body {
+    margin: 2px 0 4px;
+    word-break: break-word;
+}
+
+#stmem-drawer .stmem-note-clue {
+    color: #d8a63a;
+}
+
+#stmem-drawer .stmem-note-toggle {
+    padding: 1px 8px;
+    min-height: 0;
+    font-size: 0.85em;
+    white-space: nowrap;
+}
+
 /* 总结模型面板 */
 
 /* 并进主面板后的折叠区块（<details>）：不能再用酒馆的 inline-drawer，

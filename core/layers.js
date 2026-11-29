@@ -3,8 +3,224 @@
  * 这个文件不 import 宿主模块，全部函数可在 Node 里直接跑。
  */
 
-import { SCHEMA_VERSION } from './constants.js';
+import { INJECT_CAPS, MAX_NOTES_TOTAL, NOTE_FIELD_LIMITS, SCHEMA_MIN_READABLE, SCHEMA_VERSION } from './constants.js';
 import { buildGrams, clampInt, clipText, floorLabel } from './util.js';
+
+/**
+ * 按统一上限把一条笔记的字段夹紧（超长用省略号裁，不原样写入）。
+ *
+ * 为什么必须在上限处做：模型写 2000 字的 out 也照样"格式正确"，
+ * 只靠提示词说"600 字"挡不住；而单条笔记破几百字，索引行就会被一条撑爆。
+ * 上限表见 constants.NOTE_FIELD_LIMITS（quote ≤40 是冻结项）。
+ * @param {object} note
+ * @returns {object} 新的笔记对象（不改入参）
+ */
+export function clampNoteFields(note) {
+    const item = note && typeof note === 'object' ? /** @type {Record<string, any>} */ (note) : {};
+    const limits = NOTE_FIELD_LIMITS;
+    // clipText 是"截到 n 再补省略号"，产出 n+1 个字；这里传 max-1，
+    // 保证裁完正好 ≤ max（否则每个字段都会静默超限一个字）。
+    const clip = (value, max) => {
+        const text = String(value ?? '').trim();
+        return text.length > max ? clipText(text, Math.max(1, max - 1)) : text;
+    };
+    const who = (Array.isArray(item.who) ? item.who : String(item.who || '').split(/[、,，/／+＋]/))
+        .map((name) => String(name || '').trim())
+        .filter(Boolean)
+        .slice(0, limits.who)
+        .map((name) => (name.length > limits.whoItem ? clipText(name, Math.max(1, limits.whoItem - 1)) : name));
+
+    return {
+        ...item,
+        kind: item.kind,
+        time: clip(item.time, limits.time),
+        place: clip(item.place, limits.place),
+        who,
+        what: clip(item.what, limits.what),
+        out: clip(item.out, limits.out),
+        quote: clip(item.quote, limits.quote),
+        clue: clip(item.clue, limits.clue),
+    };
+}
+
+/**
+ * 这个版本的数据能不能读。
+ *
+ * 为什么单独一个函数：v3 是"只有 mem_stages 散文"的旧结构，v4 才有笔记数组。
+ * 读侧必须同时接受两者，否则老聊天升级扩展后直接读不出记忆（比丢功能更糟的是丢数据感）。
+ * @param {unknown} version
+ * @returns {boolean}
+ */
+export function isSupportedSchema(version) {
+    const v = Number(version);
+    return Number.isFinite(v) && v >= SCHEMA_MIN_READABLE && v <= SCHEMA_VERSION;
+}
+
+/**
+ * 超出全局上限时挑出要淘汰（折进 L4）的笔记 id。
+ *
+ * 淘汰顺序（严格按此）：可检索度 R 最低的先走；
+ * 只动 `imp < 5` 且 `conf === 'unconfirmed'` 的（没校对过、也不重要）；
+ * 第一轮淘完还超，再动已校对但仍不重要的；`imp === 5` 是永久锚点，永远不动。
+ * @param {{notes:Array<object>, cap?:number}} input
+ * @returns {{evict:string[], keep:number}}
+ */
+export function chooseNoteEvictions({ notes, cap = MAX_NOTES_TOTAL } = {}) {
+    const list = Array.isArray(notes) ? notes.filter((note) => note && typeof note === 'object') : [];
+    const limit = Math.max(1, Math.trunc(Number(cap) || MAX_NOTES_TOTAL));
+    const over = list.length - limit;
+    if (over <= 0) return { evict: [], keep: list.length };
+
+    const rOf = (note) => {
+        const item = /** @type {Record<string, any>} */ (note);
+        return Number.isFinite(Number(item.r)) ? Number(item.r) : Number(item.s) || 0;
+    };
+    const idOf = (note, index) => {
+        const item = /** @type {Record<string, any>} */ (note);
+        return String(item.id || `idx-${index}`);
+    };
+    const indexed = list.map((note, index) => ({ note, index, id: idOf(note, index), r: rOf(note) }));
+
+    const pass1 = indexed
+        .filter((row) => Number(row.note.imp) < 5 && String(row.note.conf || 'unconfirmed') === 'unconfirmed')
+        .sort((a, b) => a.r - b.r || a.index - b.index);
+    const pass2 = indexed
+        .filter((row) => Number(row.note.imp) < 5 && String(row.note.conf || 'unconfirmed') === 'confirmed')
+        .sort((a, b) => a.r - b.r || a.index - b.index);
+
+    /** @type {string[]} */
+    const evict = [];
+    for (const row of [...pass1, ...pass2]) {
+        if (evict.length >= over) break;
+        evict.push(row.id);
+    }
+    return { evict, keep: list.length - evict.length };
+}
+
+/**
+ * 把一条被淘汰的笔记压成 L4 归档条目：gist 取该条的 what 行（不是前 N 个字）。
+ * 淘汰不等于删除——楼层区间还在，命中时仍能回原文捞。
+ * @param {object} note
+ * @returns {{seq:number, from:number, to:number, at:number, gist:string, grams:string[], imp:number, s:number, last:number, n:number}}
+ */
+export function noteToArchiveEntry(note) {
+    const item = note && typeof note === 'object' ? /** @type {Record<string, any>} */ (note) : {};
+    const what = String(item.what || '').trim();
+    const extra = [String(item.out || '').trim(), String(item.clue || '').trim()].filter(Boolean).join('；');
+    const gist = clipText(extra ? `${what}（${extra}）` : what, 60);
+    return {
+        seq: Math.max(0, Math.trunc(Number(item.seq) || 0)),
+        from: Math.max(0, Math.trunc(Number(item.from) || 0)),
+        to: Math.max(0, Math.trunc(Number(item.to) || 0)),
+        at: Math.max(0, Math.trunc(Number(item.at) || 0)),
+        gist,
+        grams: buildGrams(`${what} ${extra}`, 200),
+        imp: Math.min(5, Math.max(1, Math.trunc(Number(item.imp) || 3))),
+        s: Math.max(0, Number(item.s) || 0),
+        last: Math.max(0, Math.trunc(Number(item.last) || 0)),
+        n: Math.max(0, Math.trunc(Number(item.n) || 0)),
+    };
+}
+
+/**
+ * 笔记进注入时的单行成本估算：字数 + 分隔符开销。
+ * 抽出来是为了让「按整条丢」的预算判断和真实渲染用同一套口径。
+ * @param {object} note
+ * @returns {number}
+ */
+export function noteCost(note) {
+    const item = note && typeof note === 'object' ? /** @type {Record<string, any>} */ (note) : {};
+    const who = Array.isArray(item.who) ? item.who.join('、') : String(item.who || '');
+    const text = [item.time, item.place, who, item.what, item.out, item.clue]
+        .map((value) => String(value || '').trim())
+        .join('');
+    return text.length + 8;
+}
+
+/**
+ * 把笔记压成「一行一条」的索引，供注入用。
+ *
+ * 这是文章说的顶层必须小：细节留在 L2，注入只放"我知道什么、去哪找"。
+ * 一行样貌：`241-260 12-15 清风苑 | 王威承诺陪秋穗办卡 | 伏笔:未拆的信`
+ *
+ * 行首**必须是楼层区间**（from+1 到 to+1，与 memoryLine / floorLabel 的 1 基展示一致）：
+ * seq 只是排序号，不是可回捞的地址；丢了楼层区间，索引就退化成摘要，
+ * "按需回原文"这条链路就断了。
+ *
+ * 超长时按**字段**退让（先丢伏笔、再丢结果、最后截 what），不切断结构。
+ * @param {Array<object>} notes
+ * @param {{maxLines?:number, maxChars?:number}} [options] maxLines 取最新几条，maxChars 是单行上限
+ * @returns {string[]}
+ */
+export function notesToIndexLines(notes, { maxLines = 8, maxChars = 60 } = {}) {
+    const list = Array.isArray(notes) ? notes.filter((note) => note && typeof note === 'object') : [];
+    if (!list.length) return [];
+
+    const limit = Math.max(1, Math.trunc(Number(maxLines) || 8));
+    const perLine = Math.max(20, Math.trunc(Number(maxChars) || 60));
+    // 最新的笔记信息密度最高（旧的该沉底甚至被 dreaming 下推），所以取尾部
+    const picked = list.slice(-limit);
+
+    return picked.map((note) => {
+        const item = /** @type {Record<string, any>} */ (note);
+        const from = Math.max(0, Math.trunc(Number(item.from) || 0));
+        const to = Math.max(from, Math.trunc(Number(item.to) || from));
+        const prefix = `${from + 1}-${to + 1}`;
+        const head = [String(item.time || '').trim(), String(item.place || '').trim()]
+            .filter(Boolean)
+            .join(' ');
+        const what = String(item.what || '').trim();
+        const out = String(item.out || '').trim();
+        const clue = String(item.clue || '').trim();
+
+        const build = (clueText, outText, whatText) => {
+            const parts = [`${prefix}${head ? ` ${head}` : ''}`];
+            if (whatText) parts.push(whatText);
+            if (outText) parts.push(outText);
+            if (clueText) parts.push(`伏笔:${clueText}`);
+            return parts.join(' | ');
+        };
+
+        const full = build(clue, out, what);
+        if (full.length <= perLine) return full;
+
+        // 依次退让：去掉伏笔 → 去掉结果 → 截断 what（楼层区间与时间地点永不丢）
+        const noClue = build('', out, what);
+        if (noClue.length <= perLine) return noClue;
+
+        const noOut = build('', '', what);
+        if (noOut.length <= perLine) return noOut;
+
+        const room = perLine - `${prefix} | `.length - 1;
+        return `${prefix} | ${clipText(what, Math.max(4, room - 1))}`;
+    });
+}
+
+/**
+ * 按整条笔记切预算：装不下就整条丢，绝不返回"半条笔记"。
+ *
+ * 文章里"整段被截半句"是最伤记忆质量的失败模式（模型会把半句话当真），
+ * 所以宁可少一条，也不给半条。
+ * @param {Array<object>} notes
+ * @param {number} maxChars
+ * @returns {Array<object>}
+ */
+export function sliceNotesByBudget(notes, maxChars) {
+    const list = Array.isArray(notes) ? notes.filter((note) => note && typeof note === 'object') : [];
+    const budget = Math.max(0, Math.trunc(Number(maxChars) || 0));
+    if (!list.length || !budget) return [];
+
+    /** @type {Array<object>} */
+    const kept = [];
+    let used = 0;
+    for (const note of list) {
+        const cost = noteCost(note);
+        if (used + cost > budget) break; // 停止而不是跳过：保持顺序语义，后面的也不会更短
+        kept.push(note);
+        used += cost;
+    }
+    return kept;
+}
 
 /**
  * 把聊天变量里读到的 meta 规整成可信结构（旧值缺字段、被改成字符串都能兜住）。
@@ -445,6 +661,173 @@ export function composeInjection({ blocks, maxChars, reserveForLastBlock = 0, pr
 }
 
 /**
+ * 可以被打补丁的字段。白名单而不是黑名单：模型瞎写字段名时宁可跳过，也不要污染笔记。
+ */
+const EDITABLE_NOTE_FIELDS = Object.freeze(['kind', 'time', 'place', 'who', 'what', 'out', 'quote', 'clue', 'imp']);
+
+/**
+ * 把 dreaming 给出的 corrections 应用到笔记上。
+ *
+ * 三条原则：只改能对上 id 的；对不上就忽略并计入 skipped；改完置 confirmed
+ * （dreaming 是对着原文校对的，所以这次修改本身就是一次确认）。
+ *
+ * `removed` 返回被 drop / merge 掉的原对象：宿主直接 `noteToArchiveEntry` 落 L4，
+ * 不用靠"前后差集"猜删了谁。
+ * @param {Array<object>} notes
+ * @param {Array<object>} corrections
+ * @returns {{notes:Array<object>, applied:number, skipped:Array<{op:string, id:string, reason:string}>, removed:Array<object>}}
+ */
+export function applyCorrections(notes, corrections) {
+    /** @type {Array<object>} */
+    const list = (Array.isArray(notes) ? notes : [])
+        .filter((note) => note && typeof note === 'object')
+        .map((note) => ({ ...note, who: Array.isArray(note.who) ? [...note.who] : [] }));
+    const ops = Array.isArray(corrections) ? corrections : [];
+    /** @type {Array<{op:string, id:string, reason:string}>} */
+    const skipped = [];
+    /** @type {Array<object>} */
+    const removed = [];
+    let applied = 0;
+
+    const findIndex = (id) => list.findIndex((note) => String(note.id) === String(id));
+
+    for (const raw of ops) {
+        const op = String(raw?.op || '').toLowerCase();
+        if (op === 'fix') {
+            const id = String(raw?.id || '').trim();
+            const field = String(raw?.field || '').trim().toLowerCase();
+            const value = String(raw?.value ?? '').trim();
+            const at = id ? findIndex(id) : -1;
+            if (at < 0) { skipped.push({ op: 'fix', id, reason: 'no-note' }); continue; }
+            if (!EDITABLE_NOTE_FIELDS.includes(field)) { skipped.push({ op: 'fix', id, reason: 'field' }); continue; }
+            if (!value) { skipped.push({ op: 'fix', id, reason: 'empty' }); continue; }
+
+            const note = /** @type {Record<string, any>} */ (list[at]);
+            if (field === 'kind') note.kind = normalizeNoteKindLocal(value);
+            else if (field === 'who') note.who = value.split(/[、,，/／+＋]/).map((item) => item.trim()).filter(Boolean);
+            else if (field === 'imp') note.imp = clampInt(value, 1, 5, Number(note.imp) || 3);
+            else note[field] = value;
+            // 修复也要过同一把尺子：模型可能用 fix 把 200 字的 quote 塞回来，
+            // 那样"入库的"和"改出来的"就两套标准了。
+            const clamped = clampNoteFields(note);
+            Object.assign(note, {
+                time: clamped.time,
+                place: clamped.place,
+                who: clamped.who,
+                what: clamped.what,
+                out: clamped.out,
+                quote: clamped.quote,
+                clue: clamped.clue,
+            });
+            note.conf = 'confirmed';
+            applied += 1;
+        } else if (op === 'drop') {
+            const id = String(raw?.id || '').trim();
+            const at = id ? findIndex(id) : -1;
+            if (at < 0) { skipped.push({ op: 'drop', id, reason: 'no-note' }); continue; }
+            removed.push(list[at]);
+            list.splice(at, 1);
+            applied += 1;
+        } else if (op === 'confirm') {
+            const ids = Array.isArray(raw?.ids) ? raw.ids.map((item) => String(item).trim()) : [];
+            if (!ids.length) { skipped.push({ op: 'confirm', id: '', reason: 'empty' }); continue; }
+            for (const id of ids) {
+                const at = id ? findIndex(id) : -1;
+                if (at < 0) { skipped.push({ op: 'confirm', id, reason: 'no-note' }); continue; }
+                list[at].conf = 'confirmed';
+                applied += 1;
+            }
+        } else if (op === 'merge') {
+            const ids = Array.isArray(raw?.ids) ? raw.ids.map((item) => String(item).trim()) : [];
+            const [targetId, sourceId] = ids;
+            const targetAt = targetId ? findIndex(targetId) : -1;
+            const sourceAt = sourceId ? findIndex(sourceId) : -1;
+            if (targetAt < 0 || sourceAt < 0 || targetAt === sourceAt) {
+                skipped.push({ op: 'merge', id: `${targetId || ''}+${sourceId || ''}`, reason: 'no-note' });
+                continue;
+            }
+            const target = /** @type {Record<string, any>} */ (list[targetAt]);
+            const source = /** @type {Record<string, any>} */ (list[sourceAt]);
+            const join = (a, b) => {
+                const left = String(a || '').trim();
+                const right = String(b || '').trim();
+                if (!right) return left;
+                if (!left) return right;
+                return left.includes(right) ? left : `${left}；${right}`;
+            };
+            target.what = join(target.what, source.what);
+            target.out = join(target.out, source.out);
+            target.clue = join(target.clue, source.clue);
+            target.quote = join(target.quote, source.quote);
+            target.who = [...new Set([...(target.who || []), ...(source.who || [])])];
+            target.imp = Math.max(Number(target.imp) || 3, Number(source.imp) || 3);
+            target.conf = 'confirmed';
+            removed.push(list[sourceAt]);
+            list.splice(sourceAt, 1);
+            applied += 1;
+        } else {
+            skipped.push({ op: op || '?', id: String(raw?.id || ''), reason: 'op' });
+        }
+    }
+
+    return { notes: list, applied, skipped, removed };
+}
+
+/**
+ * 和 prompt.js 里的 normalizeNoteKind 同一套规则。
+ * 放一份在这里是为了 layers.js 不反过来 import 提示词模块（那会形成环形依赖）。
+ * @param {unknown} raw
+ * @returns {'decision'|'event'|'relationship'|'clue'|'rule'}
+ */
+function normalizeNoteKindLocal(raw) {
+    const text = String(raw ?? '').trim().toLowerCase();
+    const alias = {
+        decision: 'decision', decide: 'decision', 决定: 'decision', 抉择: 'decision', 选择: 'decision', 承诺: 'decision',
+        event: 'event', 事件: 'event', 剧情: 'event', 发生: 'event', 行动: 'event',
+        relationship: 'relationship', 关系: 'relationship', 感情: 'relationship', 态度: 'relationship',
+        clue: 'clue', 线索: 'clue', 伏笔: 'clue', 悬念: 'clue', 未解: 'clue',
+        rule: 'rule', 规则: 'rule', 设定: 'rule', 约定: 'rule', 机制: 'rule',
+    };
+    const hit = alias[text];
+    return ['decision', 'event', 'relationship', 'clue', 'rule'].includes(hit) ? /** @type {any} */ (hit) : 'event';
+}
+
+/**
+ * 把已经被仪表盘吸收的笔记从 L2 删掉，只留 L3 里的那份结论。
+ *
+ * 判据：笔记已 confirmed，且它的 what 前若干字出现仪表盘里（说明这条结论已经上提）。
+ * `imp === 5` 是永久锚点，永不删。
+ *
+ * 返回的 removed 是**被删笔记对象本身**（不是 id 列表）：上层要拿它们过
+ * `noteToArchiveEntry` 追加进 mem_archive，不能凭空消失。
+ * 需要 id 时读 `removed[i].id`。
+ * @param {Array<object>} notes
+ * @param {string|string[]} dashboard
+ * @returns {{notes:Array<object>, removed:Array<object>}}
+ */
+export function promoteAndPrune(notes, dashboard) {
+    const list = Array.isArray(notes) ? notes.filter((note) => note && typeof note === 'object') : [];
+    const dash = (Array.isArray(dashboard) ? dashboard.join('\n') : String(dashboard || ''))
+        .replace(/\s+/g, '');
+    if (!list.length || !dash) return { notes: list, removed: [] };
+
+    /** @type {Array<object>} */
+    const removed = [];
+    const kept = list.filter((note) => {
+        if (Number(note.imp) === 5) return true;
+        if (String(note.conf || 'unconfirmed') !== 'confirmed') return true;
+        const what = String(note.what || '').replace(/\s+/g, '');
+        if (what.length < 4) return true;
+        const probe = what.slice(0, Math.min(10, what.length));
+        if (!dash.includes(probe)) return true;
+        removed.push(note);
+        return false;
+    });
+
+    return { notes: kept, removed };
+}
+
+/**
  * 生成一行带楼层标注的记忆行。
  * @param {{from:number, to:number}} item
  * @param {string} text
@@ -453,3 +836,76 @@ export function composeInjection({ blocks, maxChars, reserveForLastBlock = 0, pr
 export function memoryLine(item, text) {
     return `· ${floorLabel(item?.from, item?.to)} ${String(text || '').trim()}`;
 }
+
+/**
+ * 拼记忆注入块：当前状态（仪表盘）→ 历史事件（索引行 + legacy 散文）→ 被提起（召回）。
+ *
+ * 三块各有硬预算，靠 composeInjection 兜总账；最后一块预留 recall 的额度，
+ * 因为「被提起」由用户当前这句话触发，最该出现在提示词里。
+ *
+ * legacy 兼容：v3 老聊天只有 mem_stages[].text 散文，仍整段注入，
+ * 但**排在所有索引行之后**——新数据是索引，旧数据是摘要，不能混在一起抢位置。
+ * @param {{dashboard?:string|string[], notes?:Array<object>, legacyStages?:Array<{from:number,to:number,text:string}>, recalled?:string[], maxChars?:number, caps?:{index:number,dashboard:number,recall:number,buffer:number}, preamble?:string}} [input]
+ * @returns {string}
+ */
+export function composeMemoryInjection({
+    dashboard = [],
+    notes = [],
+    legacyStages = [],
+    recalled = [],
+    maxChars = 1400,
+    caps = INJECT_CAPS,
+    preamble = '',
+} = {}) {
+    const capIndex = Math.max(80, Math.trunc(Number(caps.index) || 500));
+    const capDash = Math.max(80, Math.trunc(Number(caps.dashboard) || 450));
+    const capRecall = Math.max(60, Math.trunc(Number(caps.recall) || 300));
+
+    /** 按整行装，装不下就停（不返回半行） */
+    const takeLines = (lines, limit) => {
+        const out = [];
+        let used = 0;
+        for (const raw of Array.isArray(lines) ? lines : []) {
+            const line = String(raw || '').trim();
+            if (!line) continue;
+            if (used + line.length + 1 > limit) break;
+            out.push(line);
+            used += line.length + 1;
+        }
+        return out;
+    };
+
+    const dashSource = Array.isArray(dashboard) ? dashboard : String(dashboard || '').split(/\r?\n/);
+    const dashLines = takeLines(dashSource, capDash);
+
+    // 历史：先索引行，再 legacy 散文；legacy 整段照用，只在真的没地方时按剩余空间裁剪
+    const indexLines = notesToIndexLines(notes, { maxLines: 12, maxChars: 60 });
+    const legacyLines = (Array.isArray(legacyStages) ? legacyStages : [])
+        .filter((stage) => stage && String(stage.text || '').trim())
+        .map((stage) => memoryLine(stage, stage.text));
+
+    const history = takeLines([...indexLines, ...legacyLines], capIndex);
+    // legacy 是整段摘要，整段丢掉等于那段记忆白记了：只剩它没装下、且还有空间时截断收下。
+    // 索引行没装完时不补 legacy（顺序必须是"索引在前"）。
+    const consumed = history.length;
+    if (consumed >= indexLines.length && consumed < indexLines.length + legacyLines.length) {
+        const usedChars = history.reduce((sum, line) => sum + line.length + 1, 0);
+        const room = capIndex - usedChars;
+        const nextLegacy = legacyLines[consumed - indexLines.length];
+        if (nextLegacy && room > 24) history.push(clipText(nextLegacy, room));
+    }
+
+    const recallLines = takeLines(recalled, capRecall);
+
+    return composeInjection({
+        blocks: [
+            { title: '【记忆·当前状态】', lines: dashLines },
+            { title: '【记忆·历史事件】', lines: history },
+            { title: '【记忆·被提起】', lines: recallLines },
+        ],
+        maxChars,
+        reserveForLastBlock: capRecall + 40,
+        preamble,
+    });
+}
+

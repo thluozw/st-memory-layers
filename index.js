@@ -1,11 +1,15 @@
 /**
  * 记忆分层 · Memory Layers
  *
- * 四层不是四份数据，而是**同一个记忆池的四种深度**：
- *   L1 工作记忆：最近 recentKeep 楼原文，不存储、不处理。
- *   L2 阶段摘要：每满 chunkSize 楼做一次总结 → mem_stages。
- *   L3 核心档案：每新增 profileEvery 段合并一次，按五个小节存 → mem_profile.items。
- *   L4 归档索引：可检索度掉到冷阈值的条目折成「楼层区间 + 索引」→ mem_archive。
+ * 四层不是四份数据，而是**同一个记忆池的四种深度**（依据 Anthropic
+ * 《The components of agent memory》：transcript → notes → representation → injected）：
+ *   L1 工作记忆：最近 recentKeep 楼原文，不存储、不处理；楼层号就是唯一地址。
+ *   L2 记忆笔记：每满 chunkSize 楼提炼 2–5 条结构化笔记 → mem_notes。
+ *      记的是「之后从原文里读不回来」的东西（决定/承诺/关系/规则/线索），不是缩写故事。
+ *   L3 当前状态：每新增 profileEvery 段做一次离线整理（dreaming），**整份重写** → mem_profile.items。
+ *   L4 归档索引：条数超上限或已被上提的条目折成「楼层区间 + what」→ mem_archive。
+ *
+ * 兼容：mem_stages 是 v3 的散文段落，**只读**——旧聊天照旧注入，新数据一律写 mem_notes。
  *
  * 每条记忆都带衰减状态：s（稳定度，单位楼）、last（上次被提起的楼）、n（被提起次数）。
  *   R = 2^(-Δ/s)        当前可检索度，Δ = 当前楼 - last
@@ -32,30 +36,39 @@ import {
     FLOAT_LIMITS,
     GENERATION_STALE_MS,
     HOT_R,
+    INJECT_CAPS,
     LIMITS,
     MAX_ARCHIVE_ENTRIES,
     MAX_CHUNKS_PER_TICK,
     MAX_CONSECUTIVE_FAILURES,
+    MAX_NOTES_TOTAL,
     PROFILE_SECTIONS,
     PROMPT_KEY,
     RECALL_MIN_SCORE,
+    SCHEMA_VERSION,
+    VAR_KEYS,
 } from './core/constants.js';
 import {
+    applyCorrections,
     backlogCount,
     chooseFolds,
+    chooseNoteEvictions,
     chunkProgress,
-    composeInjection,
+    composeMemoryInjection,
+    isSupportedSchema,
     itemMatchesQuery,
     makeArchiveEntry,
     makeQuery,
     matchRows,
     memoryLine,
     needsProfileMerge,
+    noteToArchiveEntry,
     isFoldedFloor,
     nextCatchUpStep,
     planRun,
     pickFabStateKey,
     progressOf,
+    promoteAndPrune,
     retryProgress,
     selectNextChunk,
     sortByFloor,
@@ -72,18 +85,22 @@ import {
 } from './core/summary-api.js';
 import { createSummaryApiPanel } from './ui/summary-api-panel.js';
 import {
+    buildDreamPrompt,
     buildProfilePrompt,
     buildStagePrompt,
     buildTranscript,
     cleanSummary,
     fitProfileSections,
+    formatNoteLine,
     isUiNotice,
+    parseDreamOutput,
+    parseNotes,
     parseProfileSections,
     parseStageSummary,
     pickQueryText,
 } from './core/prompt.js';
 import { annotate, byRetrievability, elapsed, isAnchor, purgeForgotten, rankForInjection, recall, retrievability, stabilityOf } from './core/salience.js';
-import { bindChat, clearMemory, hasChat, readHiddenFloors, readMemory, writeHiddenFloors, writeMemory } from './core/store.js';
+import { bindChat, clearMemory, hasChat, readHiddenFloors, readMemory, readNotes, writeHiddenFloors, writeMemory, writeNotes } from './core/store.js';
 import { abortError, buildGrams, clampFloat, clampInt, clipText, flattenText, isAbortError } from './core/util.js';
 
 const LOG = `[${EXT_ID}]`;
@@ -312,24 +329,129 @@ function hostBusy() {
 const stageId = (item) => `s:${item?.seq || `${item?.from}-${item?.to}`}`;
 const archiveId = (item) => `a:${item?.seq || `${item?.from}-${item?.to}`}`;
 const profileId = (item) => `p:${item?.name}`;
+const noteId = (item) => String(item?.id || `n${item?.seq ?? 0}-0`);
+
+/* ------------------------------------------------------------------ */
+/* mem_notes 的宿主侧薄封装                                            */
+/* 读写都走 core/store.js 的正式通道（readMemory/writeMemory/readNotes/ */
+/* writeNotes），宿主只负责"注入用的临时特征串"与"淘汰即归档"。        */
+/* ------------------------------------------------------------------ */
+
+/**
+ * 把一批笔记压进 L4 归档（**不得直接丢弃**，I9）。
+ * 同 from/to + 同 gist 的条目不重复写。
+ * @param {any[]} archive
+ * @param {any[]} notes
+ * @returns {any[]}
+ */
+function archiveNotes(archive, notes) {
+    const list = Array.isArray(archive) ? [...archive] : [];
+    const seen = new Set(list.map((item) => `${item?.from}-${item?.to}-${item?.gist}`));
+    for (const note of Array.isArray(notes) ? notes : []) {
+        const entry = noteToArchiveEntry(note);
+        if (!entry.gist) continue;
+        const key = `${entry.from}-${entry.to}-${entry.gist}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        list.push(entry);
+    }
+    return list.slice(-MAX_ARCHIVE_ENTRIES);
+}
+
+/**
+ * 落盘前剥掉只给注入用的临时字段。
+ *
+ * store 的 normNote 是 `{...clamped, …}` 展开，多带的键会原样存进聊天变量；
+ * 特征串有上百个元素，存进去会让每个聊天文件凭空涨几 KB，所以写之前清掉。
+ * @param {any} note
+ * @returns {any}
+ */
+function cleanNote(note) {
+    if (!note || typeof note !== 'object') return note;
+    const { grams, r, ...rest } = note;
+    return rest;
+}
+
+/**
+ * 超出全局上限时淘汰一批笔记：先归档，再从 L2 移除。
+ * @param {any[]} notes
+ * @param {any[]} archive
+ * @returns {{notes:any[], archive:any[], evicted:number}}
+ */
+function boundNotes(notes, archive) {
+    const list = Array.isArray(notes) ? notes : [];
+    const { evict } = chooseNoteEvictions({ notes: list, cap: MAX_NOTES_TOTAL });
+    if (!evict.length) return { notes: list, archive, evicted: 0 };
+    const gone = new Set(evict);
+    const dropped = list.filter((note) => gone.has(noteId(note)));
+    const kept = list.filter((note) => !gone.has(noteId(note)));
+    if (dropped.length) {
+        console.debug(LOG, `笔记超出 ${MAX_NOTES_TOTAL} 条上限，${dropped.length} 条折进归档`);
+    }
+    return { notes: kept, archive: archiveNotes(archive, dropped), evicted: dropped.length };
+}
 
 /**
  * 给三条来源的条目统一算出 R 与深度。
  * @param {ReturnType<typeof readMemory>} memory
  * @param {number} floor
  * @param {ReturnType<typeof salienceSettings>} sal
- * @returns {{stages:any[], archive:any[], profile:any[]}}
+ * @returns {{stages:any[], notes:any[], archive:any[], profile:any[]}}
  */
 function buildRows(memory, floor, sal) {
     return {
         stages: memory.stages.filter((item) => !item.retired)
             .map((item) => ({ ...annotate({ item, id: stageId(item), floor, settings: sal }), kind: 'stage' })),
+        notes: (Array.isArray(memory.notes) ? memory.notes : []).filter((item) => !item.retired)
+            .map((item) => ({ ...annotate({ item, id: noteId(item), floor, settings: sal }), kind: 'note' })),
         archive: memory.archive.filter((item) => !item.retired)
             .map((item) => ({ ...annotate({ item, id: archiveId(item), floor, settings: sal }), kind: 'archive' })),
         // 档案是聚合层，不设永久锚点（重要度只影响它的初始稳定度）
         profile: memory.profile.items.filter((item) => !item.retired)
             .map((item) => ({ ...annotate({ item, id: profileId(item), floor, settings: sal }), kind: 'profile', anchor: false })),
     };
+}
+
+/**
+ * 笔记的检索特征串。
+ *
+ * 为什么要在宿主侧算：core 的 matchRows 只从 item.text / item.gist 取 grams，
+ * 而笔记的正文在 what/out/clue 里，两者都没有——不补这一手，笔记永远召不回来。
+ * 只挂在注入时的临时对象上，落盘前 cleanNote 会剥掉（不占存储）。
+ * @param {any} note
+ * @returns {string[]}
+ */
+function noteSearchGrams(note) {
+    const item = note || {};
+    const text = [
+        item.time, item.place,
+        Array.isArray(item.who) ? item.who.join(' ') : item.who,
+        item.what, item.out, item.clue,
+    ].map((value) => String(value || '')).join(' ');
+    return buildGrams(text, 200);
+}
+
+/**
+ * 给笔记行补上 grams，其它来源原样返回。
+ * @param {any[]} rows
+ * @returns {any[]}
+ */
+function withNoteGrams(rows) {
+    return (Array.isArray(rows) ? rows : []).map((row) => (
+        row?.kind === 'note'
+            ? { ...row, item: { ...row.item, grams: noteSearchGrams(row.item) } }
+            : row
+    ));
+}
+
+/**
+ * 读四层 + 笔记，合成一个整体视图（schema 不支持时按 legacy 只读，不清空）。
+ * @returns {ReturnType<typeof readMemory> & {legacy:boolean}}
+ */
+function readAll() {
+    const memory = readMemory();
+    const legacy = !isSupportedSchema(Number(getContext().chatMetadata?.variables?.[VAR_KEYS.meta]?.v));
+    return { ...memory, legacy };
 }
 
 /** 档案小节按固定顺序排（认不出的名字排到最后）。 */
@@ -390,26 +512,32 @@ function recallExcerpt(entry) {
     return clipText(parts.join(' '), budget);
 }
 
-/** 被提起的条目该显示什么：活着的阶段用摘要，折叠过的按楼层回原文。 */
+/** 被提起的条目该显示什么：笔记只显示一行索引（不铺全文），活着的阶段用摘要，折叠过的按楼层回原文。 */
 function recallTextOf(row) {
     if (row.kind === 'archive') return recallExcerpt(row.item);
+    // F6/I4：注入里不放笔记全文，命中只带一行（≤60 字）够指路了
+    if (row.kind === 'note') return clipText(formatNoteLine(row.item).replace(/^-\s*/, ''), 60);
     return String(row.item?.text || '');
 }
 
 /**
- * 把加固结果写回三个容器。
+ * 把加固结果写回四个容器（一次写入 = 一次防抖保存）。
  * @param {Map<string, object>} boosted
  */
 function persistBoosts(boosted) {
-    const memory = readMemory();
+    const memory = readAll();
     const stages = memory.stages.map((item) => boosted.get(stageId(item)) || item);
     const archive = memory.archive.map((item) => boosted.get(archiveId(item)) || item);
     const items = memory.profile.items.map((item) => boosted.get(profileId(item)) || item);
-    writeMemory({ stages, archive, profile: { at: memory.profile.at, items } });
+    const notes = memory.notes.map((item) => cleanNote(boosted.get(noteId(item)) || item));
+    writeMemory({ stages, archive, profile: { at: memory.profile.at, items }, notes });
 }
 
 /**
  * 按当前聊天重新计算并写入注入块。同时完成「打捞即提起」的加固。
+ *
+ * 注入内容遵循「顶层必须小」：只放索引行（一条笔记一行，含楼层区间＝链接），
+ * 详情靠 /mem recall、面板、或回捞原文，不铺进提示词。
  * @returns {string}
  */
 function refreshInjection() {
@@ -420,16 +548,17 @@ function refreshInjection() {
     try {
         const sal = salienceSettings();
         const floor = currentFloor();
-        const memory = readMemory();
+        const memory = readAll();
         const rows = buildRows(memory, floor, sal);
         const query = makeQuery(pickQueryText(getContext().chat, 2, 400));
 
         // 只有沉下去、且不是「刻骨铭心」的才需要打捞；浅层本来就在注入里，重复命中也不加固
-        const deepRows = [
+        const deepRows = withNoteGrams([
             ...rows.archive.filter((row) => row.tier !== 'hot' && !row.anchor),
+            ...rows.notes.filter((row) => row.tier !== 'hot' && !row.anchor),
             ...rows.stages.filter((row) => row.tier !== 'hot' && !row.anchor),
             ...rows.profile.filter((row) => row.tier !== 'hot' && !row.anchor),
-        ];
+        ]);
         const matches = matchRows(deepRows, query, { limit: num('recallLimit'), minScore: RECALL_MIN_SCORE });
 
         const boosted = new Map();
@@ -446,23 +575,29 @@ function refreshInjection() {
             .map((row) => `【${row.item.name}】${boosted.get(row.id)?.text ?? row.item.text}`);
 
         // 选谁进提示词看可检索度，但渲染必须按楼层升序——否则被加固的旧事会排在新事前面
-        const chosenStages = rankForInjection(
-            rows.stages.filter((row) => (row.tier !== 'cold' || row.anchor) && !recalledIds.has(row.id)),
-        ).slice(0, num('keepStages'));
-        const stageLines = sortByFloor(chosenStages).map((row) => memoryLine(row.item, row.item.text));
+        const chosenNotes = sortByFloor(
+            rankForInjection(
+                rows.notes.filter((row) => (row.tier !== 'cold' || row.anchor) && !recalledIds.has(row.id)),
+            ).slice(0, num('keepStages')),
+        ).map((row) => row.item);
+
+        // 旧数据（v3）没有笔记：散文段落照旧整段注入，但排在所有索引行之后
+        const chosenStages = sortByFloor(
+            rankForInjection(
+                rows.stages.filter((row) => (row.tier !== 'cold' || row.anchor) && !recalledIds.has(row.id)),
+            ).slice(0, num('keepStages')),
+        ).map((row) => ({ from: row.item.from, to: row.item.to, text: String(row.item.text || '') }));
 
         const recallLines = recalled.map(({ row }) => `${memoryLine(row.item, recallTextOf(row))}（当时记录）`);
 
-        const text = composeInjection({
+        const text = composeMemoryInjection({
             preamble: PREAMBLE,
-            blocks: [
-                { title: '[记忆·当前状态]', lines: profileLines },
-                { title: '[记忆·历史事件]', lines: stageLines },
-                { title: '[记忆·被提起]', lines: recallLines },
-            ],
+            dashboard: profileLines,
+            notes: chosenNotes,
+            legacyStages: chosenStages,
+            recalled: recallLines,
             maxChars: num('maxInjectChars'),
-            // 给「被提起」留够一条摘录的位置（默认 400 字），否则它会因为放不下一整条而被裁掉
-            reserveForLastBlock: Math.min(num('maxInjectChars'), Math.max(240, num('recallChars') + 40)),
+            caps: INJECT_CAPS,
         });
         applyInjection(text);
         return text;
@@ -485,15 +620,18 @@ function registerFailure(reason) {
 }
 
 /**
- * 做一段阶段总结（L2）。
+ * 做一段记忆笔记（L2）。
+ *
+ * 与旧版的区别：不再写一段散文进 mem_stages，而是让模型产出 2–5 条结构化笔记。
+ * `at` 按 core 的语义记**楼层下标**（不是时间戳），剧情内日期放在笔记的 time 字段。
  * @param {{from:number, to:number}} range
- * @returns {Promise<boolean>}
+ * @returns {Promise<{ok:boolean, created:boolean, skipped:boolean, notes?:number}>}
  */
 async function summarizeOnce({ from, to }) {
     const identity = chatIdentity();
     const chat = getContext().chat;
     const transcript = buildTranscript(chat, from, to, num('transcriptChars'));
-    const before = readMemory();
+    const before = readAll();
     const seq = before.meta.stageSeq + 1;
     const floor = currentFloor();
 
@@ -518,39 +656,230 @@ async function summarizeOnce({ from, to }) {
         return { ok: false, created: false, skipped: false };
     }
 
-    // 重要度由模型在这段总结时判定：1 琐事 … 5 不可磨灭
-    const { text, importance } = parseStageSummary(raw, { maxChars: num('maxStageChars') });
-    if (!text) {
-        registerFailure('模型返回空摘要');
+    // 重要度仍由 parseStageSummary 从首行 IMPORTANCE 取（模型没写就按普通推进 3）。
+    // 它是**段级**判定，所以这一段的每条笔记共用同一个 imp——这也是旧语义（一次总结判一次）。
+    const { importance } = parseStageSummary(raw, { maxChars: num('maxStageChars') });
+    const parsed = parseNotes(raw, { from, to, seq, at: floor, maxChars: num('maxStageChars') });
+    if (!parsed.length) {
+        registerFailure('模型没有产出任何笔记');
         return { ok: false, created: false, skipped: false };
     }
+    const notes = parsed.map((note) => ({ ...note, imp: importance, last: floor }));
 
-    const fresh = readMemory();
+    const fresh = readAll();
     const now = Date.now();
-    // 新生成的记忆是新鲜的：last 记当前楼，R 从 1 开始往下掉。
-    const stage = { seq, from, to, at: now, text, imp: importance, s: 0, last: floor, n: 0 };
-    const kept = fresh.stages.filter((item) => Number(item?.seq) < seq);
+    // 同一 seq 重跑时以新结果为准（重试/追平都可能重算同一段）
+    const kept = fresh.notes.filter((item) => Number(item?.seq) < seq);
+    const bounded = boundNotes([...kept, ...notes], fresh.archive);
+
     writeMemory({
-        stages: [...kept, stage],
-        meta: { ...fresh.meta, cursor: to + 1, stageSeq: seq, updatedAt: now, failures: 0 },
+        notes: bounded.notes.map(cleanNote),
+        archive: bounded.archive,
+        meta: {
+            ...fresh.meta,
+            v: SCHEMA_VERSION,
+            cursor: to + 1,
+            stageSeq: seq,
+            updatedAt: now,
+            failures: 0,
+        },
     });
-    return { ok: true, created: true, skipped: false };
+    return { ok: true, created: true, skipped: false, notes: notes.length };
 }
 
 /**
- * 合并核心档案（L3），按小节存成独立条目，各自衰减。
+ * 离线整理（dreaming）：拿原文校对笔记 → 上提结论 → 重写当前状态 → 下推细节。
+ *
+ * 与旧 mergeProfile 的区别：输入多了**原文片段**（校对依据），输出分成 CORRECTIONS 与 DASHBOARD 两块，
+ * 调用次数不变（仍是每 profileEvery 段一次）。解析不出仪表盘时**不动笔记**。
+ * @param {{memory:any, pending:any[]}} input
+ * @returns {Promise<boolean>}
+ */
+async function dreamOnce({ memory, pending }) {
+    const identity = chatIdentity();
+    const chat = getContext().chat;
+    const every = num('profileEvery');
+
+    // 只喂最近 profileEvery 段（每段最多 5 条），避免单次输入过长
+    const seqs = [...new Set(pending.map((note) => Number(note.seq) || 0))].sort((a, b) => a - b).slice(-every);
+    const use = pending.filter((note) => seqs.includes(Number(note.seq) || 0));
+
+    const dashboardText = sortProfile(memory.profile.items.filter((item) => !item.retired).map((item) => ({ item })))
+        .map(({ item }) => `【${item.name}】${item.text}`)
+        .join('\n');
+
+    const excerpts = buildDreamExcerpts(chat, use);
+
+    const prompt = buildDreamPrompt({
+        notes: use,
+        transcriptExcerpts: excerpts,
+        dashboard: dashboardText,
+        maxChars: num('maxProfileChars'),
+        extra: settings().extraInstruction,
+    });
+    const raw = await withRetry(() => runSummaryPrompt(prompt));
+    if (disposed || chatIdentity() !== identity) return false;
+
+    const { corrections, dashboard } = parseDreamOutput(raw);
+    if (!corrections.length && !dashboard) {
+        registerFailure('模型没有返回可用的整理结果');
+        return false;
+    }
+
+    const now = Date.now();
+    const floor = currentFloor();
+    const fresh = readAll();
+    let nextNotes = fresh.notes;
+    let archive = fresh.archive;
+    /** @type {any[]} 需要折进 L4 的笔记（drop / merge 掉的、被下推的、超上限的） */
+    const toArchive = [];
+    let appliedCount = 0;
+
+    // ① 校对：只改能对上 id 的；被 drop / merge 掉的原对象由 core 在 removed 里返回
+    if (corrections.length) {
+        const result = applyCorrections(nextNotes, corrections);
+        nextNotes = result.notes;
+        appliedCount = result.applied;
+        toArchive.push(...(Array.isArray(result.removed) ? result.removed : []));
+        if (result.skipped.length) {
+            console.debug(LOG, `dreaming 跳过 ${result.skipped.length} 条无法应用的修正`, result.skipped.slice(0, 3));
+        }
+    }
+
+    // ② 仪表盘：整份重写（不是追加）；模型没给就不动原档案
+    let items = fresh.profile.items;
+    if (dashboard) {
+        const sections = fitProfileSections(parseProfileSections(dashboard), num('maxProfileChars'));
+        if (sections.length) items = mergeProfileItems({ sections, previous: fresh.profile.items, source: use, floor, sal: salienceSettings() });
+        // ③ 下推：已被仪表盘吸收的笔记从 L2 移走，同样先进 L4（不静默删除）
+        const pruned = promoteAndPrune(nextNotes, dashboard);
+        nextNotes = pruned.notes;
+        toArchive.push(...(Array.isArray(pruned.removed) ? pruned.removed : []));
+    }
+
+    // ④ 上限：超出全局条数上限的笔记同样折进归档
+    archive = archiveNotes(archive, toArchive);
+    const bounded = boundNotes(nextNotes, archive);
+
+    writeMemory({
+        notes: bounded.notes.map(cleanNote),
+        archive: bounded.archive,
+        profile: { at: now, items },
+        meta: {
+            ...fresh.meta,
+            v: SCHEMA_VERSION,
+            profileAt: seqs.length ? seqs[seqs.length - 1] : fresh.meta.profileAt,
+            updatedAt: now,
+        },
+    });
+    console.debug(LOG, `dreaming 完成：修正 ${appliedCount} 条、下推 ${toArchive.length} 条，笔记 ${fresh.notes.length} → ${bounded.notes.length}，归档 ${bounded.archive.length}`);
+    return true;
+}
+
+/**
+ * 给 dreaming 取每段的原文片段。
+ *
+ * core 要的是「校对依据」，所以覆盖面比压缩率重要：每段 ≤1200 字，
+ * **重要度高的段给满预算**，段内先取首尾楼再补中间（首尾通常包含场景切换与决定）。
+ * 我们没有逐楼重要度，所以按段级 imp 分配——这是与规格「优先 imp≥4 的楼」的已知差异。
+ * @param {any[]} chat
+ * @param {any[]} notes
+ * @returns {Array<{from:number, to:number, text:string}>}
+ */
+function buildDreamExcerpts(chat, notes) {
+    const list = Array.isArray(chat) ? chat : [];
+    /** @type {Map<string, {from:number, to:number, imp:number}>} */
+    const ranges = new Map();
+    for (const note of notes) {
+        const key = `${note.from}-${note.to}`;
+        if (!ranges.has(key)) ranges.set(key, { from: note.from, to: note.to, imp: 0 });
+        const entry = ranges.get(key);
+        entry.imp = Math.max(entry.imp, Number(note.imp) || 3);
+    }
+
+    return [...ranges.values()]
+        .sort((a, b) => a.from - b.from)
+        .map(({ from, to, imp }) => {
+            const budget = imp >= 4 ? 1200 : 900;
+            const start = Math.max(0, Math.trunc(from));
+            const end = Math.min(list.length - 1, Math.trunc(to));
+            /** @type {number[]} */
+            const ids = [];
+            for (let i = start; i <= end; i += 1) {
+                const message = list[i];
+                if (!message || isUiNotice(message)) continue;
+                if (!flattenText(message.mes)) continue;
+                ids.push(i);
+            }
+            if (!ids.length) return { from, to, text: '' };
+
+            // 首尾各留一些，再把剩余预算均分到中间楼层
+            const head = ids.slice(0, 2);
+            const tail = ids.slice(-2);
+            const middle = ids.slice(2, Math.max(2, ids.length - 2));
+            const ordered = [...new Set([...head, ...tail, ...middle])];
+            const per = Math.max(120, Math.floor(budget / ordered.length));
+
+            const parts = ordered.map((id) => {
+                const message = list[id];
+                const name = String(message.name || (message.is_user ? 'User' : 'Char')).trim() || 'Char';
+                return `${name}: ${clipText(flattenText(message.mes), per)}`;
+            });
+            return { from, to, text: clipText(parts.join('\n'), budget) };
+        })
+        .filter((item) => item.text);
+}
+
+/**
+ * 把 dreaming 产出的五节文本合进档案条目，保留各小节自己的衰减状态。
+ * 抽出来是为了让 dreamOnce 只管流程，不把这段三四十行的状态合并塞在中间。
+ * @param {{sections:Array<{name:string,text:string}>, previous:any[], source:any[], floor:number, sal:any}} input
+ * @returns {any[]}
+ */
+function mergeProfileItems({ sections, previous, source, floor, sal }) {
+    const covered = (Array.isArray(source) ? source : []).map((note) => ({
+        imp: Math.min(5, Math.max(1, Math.trunc(Number(note?.imp) || 3))),
+        grams: new Set(buildGrams(`${note?.what || ''} ${note?.out || ''} ${note?.clue || ''}`, 120)),
+    }));
+
+    return sections.map(({ name, text }) => {
+        const grams = buildGrams(text, 200);
+        const hits = covered.filter((entry) => grams.some((gram) => entry.grams.has(gram)));
+        const mentionedImp = hits.length ? Math.max(...hits.map((entry) => entry.imp)) : 0;
+        const old = (Array.isArray(previous) ? previous : []).find((item) => item.name === name);
+
+        if (!old) return { name, text, grams, imp: mentionedImp || 3, s: 0, last: floor, n: 0 };
+
+        const imp = Math.max(Math.min(5, Math.max(1, Math.trunc(Number(old.imp) || 3))), mentionedImp || 0);
+        // 作废状态跟着小节走：用户手动作废过的，重写时不能悄悄复活
+        const retired = old.retired === true;
+        if (!hits.length) return { name, text, grams, imp, retired, s: old.s, last: old.last, n: old.n };
+
+        const row = annotate({ item: old, id: profileId(old), floor, settings: sal });
+        const next = recall(old, { floor, r: row.r, gain: sal.gain, maxStability: sal.maxStability, halfLife: sal.halfLife });
+        return { name, text, grams, imp, retired, s: next.s, last: next.last, n: next.n };
+    });
+}
+
+/**
+ * 合并核心档案（L3）。
+ *
+ * 有笔记 → 走 dreaming（校对 + 重写仪表盘）；旧聊天只有散文段落 → 退回原来的合并路径，
+ * 保证 v3 数据升级后仍能更新档案（I8/I10）。
  * @param {boolean} [force] 忽略 profileEvery 门槛（面板「重建档案」用）
  * @returns {Promise<boolean>}
  */
 async function mergeProfile(force = false) {
-    const memory = readMemory();
+    const memory = readAll();
     if (!force && !needsProfileMerge(memory.meta, { profileEvery: num('profileEvery') })) return false;
 
-    const pending = memory.stages.filter((item) => Number(item?.seq) > memory.meta.profileAt && !item.retired);
-    if (!pending.length) return false;
+    const pendingNotes = memory.notes.filter((item) => Number(item?.seq) > memory.meta.profileAt && !item.retired);
+    const pendingStages = memory.stages.filter((item) => Number(item?.seq) > memory.meta.profileAt && !item.retired);
+    if (pendingNotes.length) return dreamOnce({ memory, pending: pendingNotes });
+    if (!pendingStages.length) return false;
 
     const identity = chatIdentity();
-    const use = pending.slice(-6);
+    const use = pendingStages.slice(-6);
     // 作废的小节不再喂进合并，否则模型会把它写回来
     const profileText = sortProfile(
         memory.profile.items.filter((item) => !item.retired).map((item) => ({ item })),
@@ -646,6 +975,24 @@ function foldArchive() {
 }
 
 /**
+ * 上限内务：笔记超出全局条数上限时，按 R 淘汰并折进归档。
+ * 不调模型，所以可以在每轮内务里顺手跑一次。
+ * @returns {number} 本轮淘汰条数
+ */
+function enforceNoteCaps() {
+    const memory = readAll();
+    if (!memory.notes.length) return 0;
+    const bounded = boundNotes(memory.notes, memory.archive);
+    if (!bounded.evicted) return 0;
+    writeMemory({
+        notes: bounded.notes.map(cleanNote),
+        archive: bounded.archive,
+        meta: { ...memory.meta, updatedAt: Date.now() },
+    });
+    return bounded.evicted;
+}
+
+/**
  * 彻底遗忘：把归档里可检索度已经掉到阈值以下的条目删掉（锚点除外）。
  *
  * 这是「下沉」之后的下一站，不是「折成索引」——按遗忘曲线，这类记忆已经从
@@ -708,9 +1055,9 @@ async function withRetry(task) {
 }
 
 /**
- * 主流程：补阶段摘要 → 视情况合并档案 → 折归档 → 彻底遗忘 → 刷新注入。
+ * 主流程：补笔记 → 视情况做离线整理（dreaming）→ 折旧散文 → 彻底遗忘 → 刷新注入。
  * @param {{force?:boolean}} [options]
- * @returns {Promise<{ok:boolean, reason?:string, chunks?:number, created?:number, skipped?:number, forgotten?:number, backlog?:number}>}
+ * @returns {Promise<{ok:boolean, reason?:string, chunks?:number, created?:number, notes?:number, skipped?:number, forgotten?:number, backlog?:number}>}
  */
 async function runPipeline({ force = false } = {}) {
     if (!settings().enabled) return { ok: false, reason: '扩展未启用' };
@@ -735,6 +1082,7 @@ async function runPipeline({ force = false } = {}) {
     let chunks = 0;
     let created = 0;
     let skipped = 0;
+    let notes = 0;
 
     try {
         while (chunks < MAX_CHUNKS_PER_TICK) {
@@ -753,6 +1101,7 @@ async function runPipeline({ force = false } = {}) {
             chunks += 1;
             if (result.created) created += 1;
             if (result.skipped) skipped += 1;
+            notes += Number(result.notes) || 0;
             await sleep(0);
         }
 
@@ -760,6 +1109,7 @@ async function runPipeline({ force = false } = {}) {
         if (abortRequested) throw abortError();
         await mergeProfile(force && chunks === 0);
         foldArchive();
+        enforceNoteCaps();
         failures = 0;
         const forgotten = forgetDeep();
         const backlog = backlogCount({
@@ -768,7 +1118,7 @@ async function runPipeline({ force = false } = {}) {
             recentKeep: num('recentKeep'),
             chunkSize: num('chunkSize'),
         });
-        return { ok: true, chunks, created, skipped, forgotten, backlog };
+        return { ok: true, chunks, created, notes, skipped, forgotten, backlog };
     } catch (error) {
         if (isAbortError(error) || abortRequested) {
             // 用户主动中止不算失败：不进冷却、不加连续失败计数
@@ -888,7 +1238,7 @@ function stopCatchUp() {
  */
 function planCurrentRun() {
     const ctx = getContext();
-    const memory = readMemory();
+    const memory = readAll();
     const sal = salienceSettings();
     const floor = currentFloor();
 
@@ -896,12 +1246,13 @@ function planCurrentRun() {
         id: stageId(stage),
         r: retrievability(elapsed({ item: stage, floor }), stabilityOf(stage, sal.halfLife)),
     }));
+    // 笔记不做按 R 折叠（它们靠条数上限淘汰），只把「超上限」算进内务
     const foldable = chooseFolds({
         candidates,
         totalStages: memory.stages.length,
         keepStages: num('keepStages'),
         coldR: sal.coldR,
-    }).size;
+    }).size + Math.max(0, memory.notes.length - MAX_NOTES_TOTAL);
     const forgettable = memory.archive.length
         ? purgeForgotten(memory.archive, { floor, forgetR: float('forgetR'), halfLife: sal.halfLife }).forgotten.length
         : 0;
@@ -965,14 +1316,14 @@ const PARAM_GROUPS = [
         title: '分层与预算',
         hint: '多细、注入多少',
         fields: [
-            { key: 'chunkSize', label: '每几楼总结一次', hint: '默认 20。越小越细，请求越多' },
-            { key: 'recentKeep', label: '尾部保留原文楼数', hint: '这一段永远不总结，保证最近剧情是原文' },
-            { key: 'keepStages', label: '常驻注入几段', hint: '浅层再多也只注入这么多' },
-            { key: 'profileEvery', label: '每几段合并档案', hint: '合并一次 = 一次模型调用' },
+            { key: 'chunkSize', label: '每几楼提炼一次', hint: '默认 20。越小越细，请求越多' },
+            { key: 'recentKeep', label: '尾部保留原文楼数', hint: '这一段永远不提炼，保证最近剧情是原文' },
+            { key: 'keepStages', label: '常驻注入几条笔记', hint: '索引行一行一条，浅层再多也只注入这么多' },
+            { key: 'profileEvery', label: '每几段整理一次当前状态', hint: '一次离线整理（dreaming）= 一次模型调用' },
             { key: 'depth', label: '注入深度', hint: '距最后一条消息多少楼' },
-            { key: 'maxInjectChars', label: '注入字符上限', hint: '整块记忆的预算' },
-            { key: 'maxStageChars', label: '单段摘要上限', hint: '字' },
-            { key: 'maxProfileChars', label: '档案上限', hint: '字，按五小节均分' },
+            { key: 'maxInjectChars', label: '注入字符上限', hint: '整块记忆的预算，默认 1400（索引 500 + 状态 450 + 回捞 300）' },
+            { key: 'maxStageChars', label: '每段笔记字数上限', hint: '一段 2–5 条笔记的合计字数，默认 600' },
+            { key: 'maxProfileChars', label: '当前状态上限', hint: '整份重写（不是追加）的字数上限' },
             { key: 'transcriptChars', label: '压缩原文上限', hint: '一段对话压进提示词时的字符上限' },
         ],
     },
@@ -1052,6 +1403,13 @@ function buildPanel() {
                 </div>
             </details>
 
+            <details class="stmem-subsection">
+                <summary class="stmem-subsection-title">记忆笔记 <span class="stmem-subsection-hint">L2 逐条索引；作废后不再注入</span></summary>
+                <div class="stmem-subsection-body">
+                    <div id="stmem-notes-list" class="stmem-notes">还没有笔记</div>
+                </div>
+            </details>
+
             ${PARAM_GROUPS.map((group) => `
             <details class="stmem-subsection">
                 <summary class="stmem-subsection-title">${group.title} <span class="stmem-subsection-hint">${group.hint}</span></summary>
@@ -1074,8 +1432,9 @@ function buildPanel() {
             </details>
 
             <small class="stmem-hint">
-                记忆写在聊天变量里（mem_meta / mem_stages / mem_profile / mem_archive），随聊天文件保存，切换聊天自动隔离。
-                每条记忆都有稳定度：被剧情提起会加固、久不提起会下沉；沉到底只留楼层地址，命中时回原聊天取原文。
+                记忆写在聊天变量里（mem_meta / mem_notes / mem_profile / mem_archive），随聊天文件保存，切换聊天自动隔离。
+                笔记只记「之后从原文里读不回来」的东西：决定、承诺、关系变化、验证过的规则、未解线索。
+                每条笔记都带楼层区间（回原文的地址）和稳定度：被剧情提起会加固、久不提起会下沉。
             </small>
         </div>`;
     container.append(wrapper);
@@ -1168,12 +1527,13 @@ function buildPanel() {
         void (async () => {
             if (!hasChat()) return toast('info', '当前没有打开的聊天');
             running = true;
-            renderStatus('正在重建核心档案…');
+            renderStatus('正在整理当前状态（校对笔记 + 重写）…');
             try {
                 const ok = await mergeProfile(true);
                 foldArchive();
+                enforceNoteCaps();
                 refreshInjection();
-                toast(ok ? 'success' : 'info', ok ? '核心档案已更新' : '没有可合并的阶段记录');
+                toast(ok ? 'success' : 'info', ok ? '当前状态已重写（笔记已校对）' : '没有可整理的笔记或旧摘要');
             } catch (error) {
                 registerFailure(error?.message || String(error));
             } finally {
@@ -1182,6 +1542,13 @@ function buildPanel() {
                 refreshPreview();
             }
         })();
+    });
+    // 笔记清单里的「作废 / 恢复」：事件委托，避免每行单独绑定
+    wrapper.querySelector('#stmem-notes-list').addEventListener('click', (event) => {
+        const button = event.target?.closest?.('.stmem-note-toggle');
+        if (!button) return;
+        const retired = button.dataset.retired === '1';
+        toggleNoteRetired(String(button.dataset.id || ''), !retired);
     });
     wrapper.querySelector('#stmem-clear').addEventListener('click', () => {
         if (!hasChat()) return;
@@ -1323,24 +1690,29 @@ function renderStatus(extra = '') {
         node.textContent = '当前没有打开的聊天';
         return;
     }
-    const memory = readMemory();
+    const memory = readAll();
     const sal = salienceSettings();
     const rows = buildRows(memory, currentFloor(), sal);
     const count = (list, tier) => list.filter((row) => row.tier === tier).length;
-    const all = [...rows.stages, ...rows.archive, ...rows.profile];
+    const all = [...rows.notes, ...rows.stages, ...rows.archive, ...rows.profile];
 
     const parts = [
         `共 ${getContext().chat.length} 楼`,
         memory.meta.cursor > 0 ? `已总结至第 ${memory.meta.cursor} 楼` : '尚未总结',
+        `笔记 ${memory.notes.length} 条`,
+        memory.stages.length ? `旧摘要 ${memory.stages.length} 段` : '',
         `浅 ${count(all, 'hot')} / 中 ${count(all, 'warm')} / 深 ${count(all, 'cold')}`,
         `锚 ${all.filter((row) => row.anchor).length}`,
         `档案 ${rows.profile.length} 节`,
         `归档 ${rows.archive.length} 条`,
-    ];
-    const retiredCount = memory.stages.filter((item) => item.retired).length
+    ].filter(Boolean);
+    const retiredCount = memory.notes.filter((item) => item.retired).length
+        + memory.stages.filter((item) => item.retired).length
         + memory.archive.filter((item) => item.retired).length
         + memory.profile.items.filter((item) => item.retired).length;
     if (retiredCount) parts.push(`作废 ${retiredCount}`);
+    // 旧结构（v3 散文）只读兼容：不迁移、不重跑，只是照旧注入
+    if (memory.legacy && memory.stages.length) parts.push('旧结构只读');
 
     const backlog = backlogCount({
         totalFloors: getContext().chat.length,
@@ -1362,12 +1734,91 @@ function renderStatus(extra = '') {
     else if (halted) parts.push('连续失败已暂停');
     else if (!settings().autoRun) parts.push('自动整理关');
     node.textContent = extra ? `${extra}（${parts.join(' · ')}）` : parts.join(' · ');
+    renderNotesList();
 }
 
 function refreshPreview() {
     const node = document.getElementById('stmem-preview');
     if (!node) return;
     node.value = refreshInjection();
+}
+
+/** 笔记类型的中文标签（面板显示用；解析层只认英文枚举）。 */
+const NOTE_KIND_LABEL = Object.freeze({
+    decision: '决定',
+    event: '事件',
+    relationship: '关系',
+    clue: '线索',
+    rule: '规则',
+});
+
+/** 面板里要转义：笔记内容来自模型，可能带 < >。 */
+function escapeHtml(value) {
+    return String(value ?? '').replace(/[&<>"']/g, (char) => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+    }[char]));
+}
+
+/**
+ * 在面板里列出现有笔记，支持单条作废/恢复（复用 retired 机制，不删数据）。
+ * 只渲染最近 30 条：这是给人核对用的清单，不是全量数据库。
+ */
+function renderNotesList() {
+    const box = document.getElementById('stmem-notes-list');
+    if (!box) return;
+    if (!hasChat()) {
+        box.textContent = '当前没有打开的聊天';
+        return;
+    }
+    const notes = readNotes();
+    if (!notes.length) {
+        box.textContent = '还没有笔记。攒满一整段后会自动提炼（旧聊天的散文摘要在「注入预览」里照旧生效）。';
+        return;
+    }
+
+    const rows = notes.slice(-30).reverse().map((note) => {
+        const id = noteId(note);
+        const head = [
+            `<span class="stmem-note-id">${escapeHtml(id)}</span>`,
+            `<span class="stmem-note-kind stmem-note-${escapeHtml(note.kind)}">${escapeHtml(NOTE_KIND_LABEL[note.kind] || note.kind)}</span>`,
+            `<span class="stmem-note-floor">${escapeHtml(`${note.from}-${note.to}`)}</span>`,
+            note.time ? `<span class="stmem-note-meta">${escapeHtml(note.time)}</span>` : '',
+            note.place ? `<span class="stmem-note-meta">${escapeHtml(note.place)}</span>` : '',
+            note.who?.length ? `<span class="stmem-note-meta">${escapeHtml(note.who.join('、'))}</span>` : '',
+            note.conf === 'confirmed' ? '<span class="stmem-note-conf" title="dreaming 已对着原文核对过">已核对</span>' : '',
+        ].filter(Boolean).join('');
+        const body = [
+            escapeHtml(note.what),
+            note.out ? `→ ${escapeHtml(note.out)}` : '',
+            note.clue ? `<span class="stmem-note-clue">伏笔:${escapeHtml(note.clue)}</span>` : '',
+        ].filter(Boolean).join(' ');
+        return `<div class="stmem-note${note.retired ? ' is-retired' : ''}" data-id="${escapeHtml(id)}">
+            <div class="stmem-note-head">${head}</div>
+            <div class="stmem-note-body">${body}</div>
+            <button class="menu_button stmem-note-toggle" data-id="${escapeHtml(id)}" data-retired="${note.retired ? '1' : '0'}">${note.retired ? '恢复' : '作废'}</button>
+        </div>`;
+    });
+
+    box.innerHTML = `<div class="stmem-notes-summary">共 ${notes.length} 条（最多保留 ${MAX_NOTES_TOTAL} 条，超出的折进归档）${notes.length > 30 ? '，下面只列最近 30 条' : ''}</div>${rows.join('')}`;
+}
+
+/** 点面板里的「作废 / 恢复」：只改 retired 标记，笔记和楼层地址都留着。 */
+function toggleNoteRetired(id, retired) {
+    const notes = readNotes();
+    let hit = false;
+    const next = notes.map((note) => {
+        if (noteId(note) !== id) return note;
+        hit = true;
+        return { ...note, retired };
+    });
+    if (!hit) {
+        toast('info', `找不到笔记 ${id}`);
+        return;
+    }
+    writeNotes(next);
+    refreshInjection();
+    refreshPreview();
+    renderStatus();
 }
 
 /* ------------------------------------------------------------------ */
@@ -1909,11 +2360,13 @@ function detachEvents() {
  * @returns {string}
  */
 function manualRecall(keyword) {
-    const memory = readMemory();
+    const memory = readAll();
     const sal = salienceSettings();
     const floor = currentFloor();
     const rows = buildRows(memory, floor, sal);
-    const all = [...rows.stages, ...rows.archive, ...rows.profile].filter((row) => row.tier !== 'hot');
+    // 笔记的正文在 what/out/clue 里，先补上特征串才搜得到
+    const all = withNoteGrams([...rows.notes, ...rows.stages, ...rows.archive, ...rows.profile])
+        .filter((row) => row.tier !== 'hot');
     const query = makeQuery(keyword);
 
     if (query.empty) return '用法：/mem recall <关键词>';
@@ -1934,18 +2387,20 @@ function manualRecall(keyword) {
 }
 
 /**
- * 作废（或恢复）命中的记忆条目。作废只加标记：不再注入、不再被召回、不再喂进档案合并，
+ * 作废（或恢复）命中的记忆条目。作废只加标记：不再注入、不再被召回、不再喂进离线整理，
  * 但数据和楼层地址都留着，所以随时能恢复。
- * @param {string} keyword 关键词或楼层号
+ *
+ * 笔记的 id 形如 `n12-0`（第 12 段的第 0 条），可以直接当参数用；关键词与楼层号照旧有效。
+ * @param {string} keyword 关键词、楼层号或笔记 id
  * @param {boolean} retired true = 作废，false = 恢复
  * @returns {string}
  */
 function retireByKeyword(keyword, retired) {
     const text = String(keyword || '').trim();
     const verb = retired ? 'forget' : 'restore';
-    if (!text) return `用法：/mem ${verb} <关键词或楼层>`;
+    if (!text) return `用法：/mem ${verb} <关键词、楼层号或笔记 id>`;
 
-    const memory = readMemory();
+    const memory = readAll();
     const query = makeQuery(text);
     const numeric = /^\d+$/.test(text) ? Number(text) : null;
     const target = { numeric, query, minScore: RECALL_MIN_SCORE };
@@ -1961,6 +2416,17 @@ function retireByKeyword(keyword, retired) {
 
     // 命令回显只摘要个大概：以前整段贴出来（档案能有 600 字），刷屏又难读
     const brief = (value, keep = 36) => clipText(String(value || ''), keep);
+    const noteHit = (note) => {
+        if (noteId(note) === text) return true;
+        // 笔记没有 text/gist/name，itemMatchesQuery 拿不到 grams，所以按字段现拼一份
+        return itemMatchesQuery({ ...note, grams: noteSearchGrams(note) }, target);
+    };
+    const notes = memory.notes.map((item) => {
+        if (Boolean(item.retired) === retired) return item;
+        if (!noteHit(item)) return item;
+        changed.push(formatNoteLine(item));
+        return { ...item, retired };
+    });
     const stages = memory.stages.map((item) => touch(item, (i) => memoryLine(i, brief(i.text))));
     const archive = memory.archive.map((item) => touch(item, (i) => memoryLine(i, brief(i.gist))));
     const items = memory.profile.items.map((item) => touch(item, (i) => `【${i.name}】${brief(i.text)}`));
@@ -1971,7 +2437,12 @@ function retireByKeyword(keyword, retired) {
             : `没有命中可恢复的作废条目：「${text}」`;
     }
 
-    writeMemory({ stages, archive, profile: { at: memory.profile.at, items } });
+    writeMemory({
+        notes: notes.map(cleanNote),
+        stages,
+        archive,
+        profile: { at: memory.profile.at, items },
+    });
     refreshInjection();
     renderStatus();
 
@@ -1991,7 +2462,7 @@ function registerCommand() {
         SlashCommandParser.addCommandObject(SlashCommand.fromProps({
             name: 'mem',
             aliases: ['memory'],
-            helpString: '记忆分层：status / preview / now / stop / hide / unhide / profile / clear / recall / forget / restore',
+            helpString: '记忆分层：status / preview / notes / now / dream / stop / hide / unhide / profile / clear / recall / forget / restore',
             callback: async (_named, unnamed) => {
                 if (!settings().enabled) return '记忆分层：扩展未启用';
                 const raw = String(unnamed ?? '').trim();
@@ -2000,28 +2471,37 @@ function registerCommand() {
 
                 if (action === 'status') {
                     if (!hasChat()) return '记忆分层：当前没有打开的聊天';
-                    const memory = readMemory();
+                    const memory = readAll();
                     const sal = salienceSettings();
                     const rows = buildRows(memory, currentFloor(), sal);
-                    const all = [...rows.stages, ...rows.archive, ...rows.profile];
+                    const all = [...rows.notes, ...rows.stages, ...rows.archive, ...rows.profile];
                     const count = (tier) => all.filter((row) => row.tier === tier).length;
                     const top = byRetrievability(all).slice(0, 3)
-                        .map((row) => `  ${(row.r * 100).toFixed(0)}% ${String(row.item.text || row.item.gist || row.item.name || '').slice(0, 40)}`);
+                        .map((row) => `  ${(row.r * 100).toFixed(0)}% ${(row.kind === 'note' ? String(row.item.what || '') : String(row.item.text || row.item.gist || row.item.name || '')).slice(0, 40)}`);
                     return [
                         `共 ${getContext().chat.length} 楼，已总结至第 ${memory.meta.cursor} 楼`,
+                        `笔记 ${memory.notes.length} 条${memory.stages.length ? `（另有旧摘要 ${memory.stages.length} 段）` : ''}`,
                         `浅层 ${count('hot')} / 中层 ${count('warm')} / 深层 ${count('cold')}`,
-                        `档案 ${rows.profile.length} 节，归档 ${rows.archive.length} 条`,
+                        `当前状态 ${rows.profile.length} 节，归档 ${rows.archive.length} 条`,
                         top.length ? `还记得最清楚的三条：\n${top.join('\n')}` : '',
                     ].filter(Boolean).join('\n');
                 }
                 if (action === 'preview') return refreshInjection() || '（当前记忆块为空）';
+                if (action === 'notes') {
+                    if (!hasChat()) return '记忆分层：当前没有打开的聊天';
+                    const notes = readNotes();
+                    if (!notes.length) return '还没有笔记。攒满一整段后会自动提炼；旧聊天的散文摘要仍会照旧注入。';
+                    const lines = notes.slice(-20).map((note) => `  ${formatNoteLine(note)}${note.retired ? '（已作废）' : ''}`);
+                    const head = `共 ${notes.length} 条笔记（下面列最近 ${lines.length} 条；/mem forget <id> 可单条作废）：`;
+                    return [head, ...lines].join('\n');
+                }
                 if (action === 'now') {
                     catchUpHalt = false; // 手动作业：解除之前的停止
                     catchUpActive = false;
                     const result = await runPipeline({ force: true });
                     if (!result.ok) return `未整理：${result.reason}`;
                     const parts = [];
-                    if (result.created) parts.push(`新增 ${result.created} 段阶段记录`);
+                    if (result.created) parts.push(`提炼 ${result.created} 段、${result.notes || 0} 条笔记`);
                     if (result.skipped) parts.push(`跳过 ${result.skipped} 段（没有可用正文）`);
                     if (result.forgotten) parts.push(`彻底遗忘 ${result.forgotten} 条`);
                     const head = `已整理：${parts.length ? parts.join('，') : '没有需要整理的新楼层'}`;
@@ -2048,9 +2528,23 @@ function registerCommand() {
                         ? `已把 ${count} 楼标记为「不进提示词」（可在面板取消，或 /mem unhide）`
                         : `已还原 ${count} 楼（不再隐藏）`;
                 }
-                if (action === 'profile') {
-                    const ok = await mergeProfile(true);
-                    return ok ? '核心档案已更新' : '没有可合并的阶段记录';
+                if (action === 'dream' || action === 'profile') {
+                    if (!hasChat()) return '记忆分层：当前没有打开的聊天';
+                    running = true;
+                    try {
+                        const ok = await mergeProfile(true);
+                        foldArchive();
+                        enforceNoteCaps();
+                        refreshInjection();
+                        refreshPreview();
+                        if (!ok) return '没有可整理的笔记或旧摘要';
+                        return action === 'dream'
+                            ? '离线整理完成：已拿原文校对笔记、并重写当前状态'
+                            : '当前状态已重写';
+                    } finally {
+                        running = false;
+                        renderStatus();
+                    }
                 }
                 if (action === 'clear') {
                     const touched = clearMemory();
@@ -2061,11 +2555,11 @@ function registerCommand() {
                 if (action === 'recall') return manualRecall(arg);
                 if (action === 'forget') return retireByKeyword(arg, true);
                 if (action === 'restore') return retireByKeyword(arg, false);
-                return '未知操作，可用：status / preview / now / stop / hide / unhide / profile / clear / recall / forget / restore';
+                return '未知操作，可用：status / preview / notes / now / dream / stop / hide / unhide / profile / clear / recall / forget / restore';
             },
             unnamedArgumentList: [
                 SlashCommandArgument.fromProps({
-                    description: 'status | preview | now | profile | clear | recall / forget / restore <关键词>',
+                    description: 'status | preview | notes | now | dream | clear | recall / forget / restore <关键词或笔记 id>',
                     typeList: [ARGUMENT_TYPE.STRING],
                     isRequired: false,
                 }),

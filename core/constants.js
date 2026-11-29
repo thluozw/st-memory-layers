@@ -8,8 +8,67 @@ export const EXT_ID = 'st-memory-layers';
 /** setExtensionPrompt 的 key，全局唯一。 */
 export const PROMPT_KEY = EXT_ID;
 
-/** 数据版本；结构变更时用它做迁移判断。v2 起条目带衰减参数（s/last/n）。 */
-export const SCHEMA_VERSION = 2;
+/**
+ * 数据版本；结构变更时用它做迁移判断。
+ * v2 起条目带衰减参数（s/last/n）；v3 是只有 mem_stages 散文的旧结构；
+ * v4 起具备 mem_notes 笔记数组（依据 Anthropic《The components of agent memory》：
+ * L2 是 memory notes，不是 compression）。
+ *
+ * 读侧必须同时接受 3 与 4：老聊天里只有散文，新聊天里才可能有笔记。
+ */
+export const SCHEMA_VERSION = 4;
+
+/** 仍然能读的最低版本（低于它的数据按最老结构兜底读取，不报错）。 */
+export const SCHEMA_MIN_READABLE = 3;
+
+/**
+ * 笔记类型。只认这五种，别的一律归一成 event —— 弱模型会写出「决定/选择/伏笔」这类中文词，
+ * 解析层做别名映射，不在提示词里堆枚举要求。
+ */
+export const NOTE_KINDS = Object.freeze(['decision', 'event', 'relationship', 'clue', 'rule']);
+
+/**
+ * 笔记可信度。新写出来的一律 unconfirmed：写的时候没核对过原文，
+ * 等 dreaming 拿 transcript 校对后才置 confirmed（文章里那条把地点记反、导致反复撞墙的例子）。
+ */
+export const NOTE_CONF = Object.freeze(['confirmed', 'unconfirmed']);
+
+/** 每段最多产出几条笔记。文章实证「小而准」胜过大而全（9 个文件 vs 413 个文件）。 */
+export const MAX_NOTES_PER_CHUNK = 5;
+
+/**
+ * 全局笔记条数上限。文章那条反例就是"写了 413 个文件反而更差"，
+ * 所以总量必须封顶；超出时按 R 从低到高淘汰，imp===5 的永久锚点不动。
+ */
+export const MAX_NOTES_TOTAL = 150;
+
+/**
+ * 单条笔记各字段的字数上限。
+ *
+ * 依据不是文笔标准，而是"一条笔记最少要多长才还能读懂"：
+ * - time/place 只当短标（12）：写长了会挤掉 what，而 what 才是主体；
+ * - what ≤60 ≈ 一句中文能说清一件事；out ≤40 ≈ 一个结论；
+ * - clue ≤30 ≈ 一个伏笔短语；quote ≤40（**冻结项 F3，不可放宽**）；
+ * - who ≤4 人、每名 ≤8 字：超过 4 人就是"群众场面"，那是 what 的活，不是名单的活。
+ * 这些上限同时用于两处：模型输出入库前（parseNotes）和 dreaming 修复时（applyCorrections），
+ * 保证"入库的"和"改出来的"按同一把尺子量。
+ */
+export const NOTE_FIELD_LIMITS = Object.freeze({
+    time: 12,
+    place: 12,
+    what: 60,
+    out: 40,
+    clue: 30,
+    quote: 40,
+    who: 4,
+    whoItem: 8,
+});
+
+/**
+ * 注入三块 + 缓冲的字符预算，合计 1400（= maxInjectChars 默认值）。
+ * 索引化之后每条笔记占十几到几十字，500 字能放 10 行左右。
+ */
+export const INJECT_CAPS = Object.freeze({ index: 500, dashboard: 450, recall: 300, buffer: 150 });
 
 /**
  * 聊天变量（chat_metadata.variables）里的键名。
@@ -17,7 +76,10 @@ export const SCHEMA_VERSION = 2;
  */
 export const VAR_KEYS = Object.freeze({
     meta: 'mem_meta',
+    /** L2：v3 及更早的散文段落（只读兼容） */
     stages: 'mem_stages',
+    /** L2：v4 起的笔记条目数组（结构见 parseNotes） */
+    notes: 'mem_notes',
     profile: 'mem_profile',
     archive: 'mem_archive',
     /** 我们自己隐藏过的楼层号（还原时只动这些，不碰用户手动 /hide 的楼） */
@@ -34,18 +96,25 @@ export const DEFAULT_SETTINGS = Object.freeze({
     chunkSize: 20,
     /** 尾部保留原文不总结的楼数，保证最近剧情永远是原文 */
     recentKeep: 8,
-    /** 常驻注入的最近阶段条数上限（浅层再多也只最多注入这么多） */
-    keepStages: 4,
+    /**
+     * 常驻注入的最近笔记条数上限。注入改成索引行后一行约 40–50 字，
+     * 500 字预算约放 10 行，8 是留余量的设定（旧值 4 是散文时代的）。
+     */
+    keepStages: 8,
     /** 每新增多少段阶段记录，合并一次核心档案（L3） */
     profileEvery: 4,
     /** 注入位置：距最后一条消息多少楼 */
     depth: 4,
-    /** 整块记忆注入的最大字符数（粗略等价 token 预算） */
-    maxInjectChars: 1200,
-    /** 单条阶段记录的目标长度 */
-    maxStageChars: 180,
-    /** 核心档案的目标长度 */
-    maxProfileChars: 600,
+    /** 整块记忆注入的最大字符数（粗略等价 token 预算；索引化后 1400 够用） */
+    maxInjectChars: 1400,
+    /** 单段阶段记录的目标长度：2–5 行笔记合计 */
+    maxStageChars: 600,
+    /**
+     * 核心档案（仪表盘）的目标长度。
+     * 必须 ≤ INJECT_CAPS.dashboard，否则会"按 600 生成、按 450 整行丢弃"，
+     * 最多 150 字静默消失（常常整节没了）。
+     */
+    maxProfileChars: 450,
     /** 一段对话压进提示词时的字符上限 */
     transcriptChars: 6000,
     /** L4 命中后回捞原文的字符上限 */

@@ -2,7 +2,8 @@
  * 提示词构造与结果清洗。纯函数，不 import 宿主模块。
  */
 
-import { PROFILE_SECTIONS } from './constants.js';
+import { DEFAULT_SETTINGS, MAX_NOTES_PER_CHUNK, NOTE_KINDS, PROFILE_SECTIONS } from './constants.js';
+import { clampNoteFields, noteCost } from './layers.js';
 import { clampInt, clipText, flattenText } from './util.js';
 
 /**
@@ -55,28 +56,41 @@ export function buildTranscript(chat, from, to, maxChars) {
 }
 
 /**
- * 阶段总结（L2）的提示词。
+ * 阶段笔记（L2）的提示词。
+ *
+ * 依据 Anthropic《The components of agent memory》：L2 应该是 memory notes（显著观察），
+ * 而不是 compaction（压缩叙述）。所以这里讲清"这段记忆用来干什么"，
+ * 而不是堆"只写 / 不写 / 不许换行"这类硬规则——文章实测硬规则会伤强模型。
  * @param {{transcript:string, maxChars:number, extra?:string}} input
  * @returns {string}
  */
 export function buildStagePrompt({ transcript, maxChars, extra = '' }) {
-    const limit = Math.max(60, Math.trunc(Number(maxChars) || 180));
+    const limit = Math.max(80, Math.trunc(Number(maxChars) || 600));
     const extraLine = String(extra || '').trim();
     return [
-        '【任务】把下面这段角色扮演对话压缩成一条“阶段记录”，供之后续写剧情时回忆用；同时判断这一段的重要程度。',
-        '【只写】场景与时间推进；关键事件及其结果；人物关系与情绪变化；新出现的人物、设定、道具、线索；尚未解决的事。',
-        '【不写】评论、续写、原文复述、文笔评价、任何标记符号。',
-        '【第一行】只写 `IMPORTANCE:数字`，数字取值 1-5：',
-        '  1 = 可忽略的琐事（过分日常、随口一提，之后想不起来也无所谓）',
-        '  2 = 小事（有信息量但不影响走向）',
-        '  3 = 正常推进（剧情在往前走）',
-        '  4 = 重要转折（关系变化、重大决定、得失关键之物）',
-        '  5 = 不可磨灭（死亡、背叛、誓言、重大真相、无法挽回的后果）',
-        `【第二行起】写正文，一段纯文本，不分点、不换行，不超过 ${limit} 字。`,
+        '【这段记忆用来做什么】',
+        '几十楼之后接着往下写时，靠它想起「当时定过什么、答应过谁、什么还没解决」。',
+        '所以写的是给未来的自己看的提醒，不是给读者看的故事梗概。',
+        '',
+        '【记什么】',
+        '只记之后从聊天记录里读不回来的：做过的决定与承诺、关系的变化、验证过的规则（世界怎么运作）、',
+        '未解的线索与伏笔、得失的关键物品。',
+        '场景、外貌、天气、位置、已经说过的对话，原文随时能查到——记下来只是噪音。',
+        '',
+        '【怎么写】',
+        `一条一行，2–5 行，合计不超过 ${limit} 字。每行六个位置用 " | " 分隔，没有内容的留空：`,
+        '- [kind] 时间 | 地点 | 人物 | 发生了什么 | 结果或决定 | 伏笔',
+        'kind 取 decision / event / relationship / clue / rule 之一。',
+        '一行样例：',
+        '- [decision] 12-14 清晨 | 清风苑三楼 | 王威、秋穗 | 王威替她扎辫子后说下午去银行 | 答应陪她办卡 | 柜台上那封没拆的信',
+        '',
+        '【第一行】只写 `IMPORTANCE:数字`（1-5），表示这一段对后续剧情的分量：',
+        '1 = 可忽略的琐事；2 = 小事；3 = 正常推进；4 = 重要转折；5 = 不可磨灭（死亡、背叛、誓言、重大真相）。',
+        '数字之后再另起一行写上面的笔记行。',
         extraLine ? `【额外要求】${extraLine}` : '',
         '【对话原文】',
         transcript,
-    ].filter(Boolean).join('\n');
+    ].filter((line) => line !== '').join('\n');
 }
 
 /**
@@ -109,6 +123,376 @@ export function parseStageSummary(raw, { maxChars, defaultImportance = 3 }) {
     const text = cleanSummary(body, maxChars);
     const fallback = Math.min(5, Math.max(1, Math.trunc(Number(defaultImportance) || 3)));
     return { text, importance: importance ?? fallback };
+}
+
+/**
+ * 笔记类型别名。弱模型常写中文或近义词，统一映射到 NOTE_KINDS 里的五个值。
+ * @param {unknown} raw
+ * @returns {'decision'|'event'|'relationship'|'clue'|'rule'}
+ */
+export function normalizeNoteKind(raw) {
+    const text = String(raw ?? '').trim().toLowerCase();
+    const alias = {
+        decision: 'decision', decide: 'decision', 决定: 'decision', 抉择: 'decision', 选择: 'decision', 承诺: 'decision',
+        event: 'event', 事件: 'event', 剧情: 'event', 发生: 'event', 行动: 'event',
+        relationship: 'relationship', 关系: 'relationship', 感情: 'relationship', 态度: 'relationship',
+        clue: 'clue', 线索: 'clue', 伏笔: 'clue', 悬念: 'clue', 未解: 'clue',
+        rule: 'rule', 规则: 'rule', 设定: 'rule', 约定: 'rule', 机制: 'rule',
+    };
+    const hit = alias[text];
+    return NOTE_KINDS.includes(hit) ? /** @type {any} */ (hit) : 'event';
+}
+
+/**
+ * 把「人物」字段拆成数组。中英文顿号、逗号、斜杠、加号都当分隔符。
+ * @param {unknown} raw
+ * @returns {string[]}
+ */
+export function parseNoteWho(raw) {
+    return String(raw ?? '')
+        .split(/[、,，/／+＋]/)
+        .map((item) => item.trim())
+        .filter((item) => item.length > 0);
+}
+
+/**
+ * 解析模型写出的笔记行。
+ *
+ * 行格式（字段可缺省，最多 6 段）：`- [kind] 时间 | 地点 | 人物 | 发生了什么 | 结果或决定 | 伏笔`
+ *
+ * 为什么不强求 JSON：弱模型写 JSON 必坏，而坏掉的 JSON 只能整段丢掉。
+ * 行格式坏了还能退化成一条 event 笔记，**内容永远不丢** —— 这是本函数的硬约束。
+ *
+ * 字段数不足 4 时的位置映射（从右往左认 what，左边的依次填 time/place）：
+ *   1 段 → what；2 段 → time, what；3 段 → time, place, what；4–6 段 → 按固定顺序。
+ * @param {unknown} raw
+ * @param {{from?:number, to?:number, seq?:number, at?:number, maxNotes?:number, maxChars?:number}} [position] 归属的楼层区间与序号；at 是创建楼层下标（与 mem_stages/归档一致，不是日期串）
+ * @returns {Array<object>} 笔记数组（可能为空：输入为空时）
+ */
+export function parseNotes(raw, {
+    from = 0,
+    to = 0,
+    seq = 0,
+    at,
+    maxNotes = MAX_NOTES_PER_CHUNK,
+    maxChars = DEFAULT_SETTINGS.maxStageChars,
+} = {}) {
+    const start = Math.max(0, Math.trunc(Number(from) || 0));
+    const end = Math.max(start, Math.trunc(Number(to) || start));
+    const stageSeq = Math.max(0, Math.trunc(Number(seq) || 0));
+    const atFloor = Number.isFinite(Number(at)) ? Math.max(0, Math.trunc(Number(at))) : start;
+    // maxNotes 只能收紧不能放宽：否则悄悄传个 20 就绕过了 F1 的每段 5 条上限
+    const cap = clampInt(maxNotes, 1, MAX_NOTES_PER_CHUNK, MAX_NOTES_PER_CHUNK);
+    const budget = clampInt(maxChars, 60, 4000, DEFAULT_SETTINGS.maxStageChars);
+
+    const source = String(raw ?? '')
+        .replace(/```[a-z]*\n?/gi, '')
+        .replace(/```/g, '');
+    if (!source.trim()) return [];
+
+    const lines = source.split(/\r?\n/).map((line) => line.trim());
+    /** @type {Array<object>} */
+    const notes = [];
+
+    for (const line of lines) {
+        if (!line) continue;
+        // 重要度标记不是笔记内容（由 parseStageSummary 单独消费）
+        if (/^[【\[]?\s*(?:IMPORTANCE|重要度|重要程度)\s*[】\]]?\s*[:：]?\s*[1-5]\s*$/i.test(line)) continue;
+
+        const body = line.replace(/^\s*(?:[-*·•]|\d+[.)、])\s*/, '').trim();
+        if (!body) continue;
+
+        let kindRaw = '';
+        let rest = body;
+        const kindMatch = body.match(/^[\[【]\s*([^\]】]{1,12})\s*[\]】]\s*(.*)$/);
+        if (kindMatch) {
+            kindRaw = kindMatch[1];
+            rest = kindMatch[2].trim();
+        }
+
+        const fields = rest.split('|').map((item) => item.trim());
+        // 超过 6 段时把多余的并进最后一段，避免丢内容
+        const capped = fields.length > 6
+            ? [...fields.slice(0, 5), fields.slice(5).join(' | ')]
+            : fields;
+
+        let time = '';
+        let place = '';
+        let whoRaw = '';
+        let what = '';
+        let out = '';
+        let clue = '';
+
+        if (capped.length >= 6) {
+            [time, place, whoRaw, what, out, clue] = capped;
+        } else if (capped.length === 5) {
+            [time, place, whoRaw, what, out] = capped;
+        } else if (capped.length === 4) {
+            [time, place, whoRaw, what] = capped;
+        } else if (capped.length === 3) {
+            [time, place, what] = capped;
+        } else if (capped.length === 2) {
+            [time, what] = capped;
+        } else {
+            [what] = capped;
+        }
+
+        // 认不出结构时整行进 what —— 宁可结构丑，也不许丢内容
+        if (!String(what || '').trim()) what = body;
+
+        notes.push(clampNoteFields({
+            id: `n${stageSeq}-${notes.length}`,
+            seq: stageSeq,
+            from: start,
+            to: end,
+            at: atFloor,
+            kind: normalizeNoteKind(kindRaw),
+            time: String(time || '').trim(),
+            place: String(place || '').trim(),
+            who: parseNoteWho(whoRaw),
+            what: String(what || '').trim(),
+            out: String(out || '').trim(),
+            quote: '',
+            clue: String(clue || '').trim(),
+            imp: 3,
+            conf: 'unconfirmed',
+            s: 0,
+            last: start,
+            n: 0,
+        }));
+    }
+
+    // 条数与字数是硬封顶：提示词里写的"2–5 行 / 600 字"只是请求，模型可以不听。
+    // 字段先按 NOTE_FIELD_LIMITS 夹紧（否则一条 2000 字的 out 就能撑破整段预算），
+    // 再按整段预算装：装不下就逐级裁（what → out → clue），裁无可裁才丢这一条。
+    /** @type {Array<object>} */
+    const capped = [];
+    let used = 0;
+    for (const note of notes) {
+        if (capped.length >= cap) break;
+        const cost = noteCost(note);
+        if (used + cost <= budget) {
+            capped.push(note);
+            used += cost;
+            continue;
+        }
+        const trimmed = shrinkNoteToBudget(note, budget - used);
+        if (trimmed) {
+            capped.push(trimmed);
+            used += noteCost(trimmed);
+        }
+        break;
+    }
+    return capped;
+}
+
+/**
+ * 把一条笔记裁到给定预算内。裁剪顺序是冻结的：what → out → clue，
+ * 一路裁到放不下为止就返回 null（表示这条该丢）。
+ *
+ * 为什么先裁 what：what 是主体，标题/时间/地点加起来只有几十字，
+ * 真正撑爆预算的一定是正文；先动正文能在保住元信息的前提下腾出最多空间。
+ * @param {object} note
+ * @param {number} budget
+ * @returns {object|null}
+ */
+function shrinkNoteToBudget(note, budget) {
+    const cur = { ...note };
+    if (noteCost(cur) <= budget) return cur;
+
+    for (const field of ['what', 'out', 'clue']) {
+        const original = String(cur[field] || '');
+        const spare = budget - noteCost(cur);
+        if (spare >= 0) return cur;
+        const target = original.length + spare;
+        // 裁到 4 字以下就没有信息量了，直接清空，交给下一个字段继续让位
+        cur[field] = target >= 4 ? clipText(original, target - 1) : '';
+    }
+
+    return noteCost(cur) <= budget ? cur : null;
+}
+
+/**
+ * 把笔记压回「带字段名」的一行，专供 dreaming 的输入。
+ *
+ * 为什么不直接用 formatNoteLine：那个会省掉空字段，模型就会按位置误读——
+ * note 缺 place 时写成 4 段，模型按 time|place|who|what 读，回头发出
+ * "把人物写进 place" 的污染性修正。字段名写死，位置歧义就没有了。
+ * @param {object} note
+ * @returns {string}
+ */
+export function formatNoteForDream(note) {
+    const item = note && typeof note === 'object' ? /** @type {Record<string, any>} */ (note) : {};
+    const who = Array.isArray(item.who) ? item.who.join('、') : String(item.who || '').trim();
+    return [
+        `id=${String(item.id || '').trim() || '（无id）'}`,
+        `kind=${normalizeNoteKind(item.kind)}`,
+        `time=${String(item.time || '').trim()}`,
+        `place=${String(item.place || '').trim()}`,
+        `who=${who}`,
+        `what=${String(item.what || '').trim()}`,
+        `out=${String(item.out || '').trim()}`,
+        `clue=${String(item.clue || '').trim()}`,
+    ].join(' | ');
+}
+
+/**
+ * 把一条笔记还原成行文本（dreaming 的输入、以及人工核对时用）。
+ * 空字段不输出，但顺序不变。
+ * @param {object} note
+ * @returns {string}
+ */
+export function formatNoteLine(note) {
+    const item = note && typeof note === 'object' ? /** @type {Record<string, any>} */ (note) : {};
+    const fields = [
+        String(item.time || '').trim(),
+        String(item.place || '').trim(),
+        Array.isArray(item.who) ? item.who.join('、') : String(item.who || '').trim(),
+        String(item.what || '').trim(),
+        String(item.out || '').trim(),
+        String(item.clue || '').trim(),
+    ];
+    // 空字段整段去掉（内部对象仍保留位置信息，这里只影响人读的行文本）
+    const kept = fields.filter(Boolean);
+    return `- [${normalizeNoteKind(item.kind)}] ${kept.join(' | ')}`.trim();
+}
+
+/**
+ * 离线整理（dreaming）的提示词。
+ *
+ * 文章的核心机制：拿 transcript 当 ground truth 去校对自己的笔记。
+ * 那个"把宝可梦中心记在东边、结果反复撞墙"的例子就是这一步救回来的，
+ * 所以我们不是再压一遍摘要，而是**纠正 + 上提**。
+ * @param {{notes?:Array<object>, transcriptExcerpts?:Array<{from:number,to:number,text:string}>, dashboard?:string|string[], maxChars?:number, extra?:string}} input
+ * @returns {string}
+ */
+export function buildDreamPrompt({
+    notes = [],
+    transcriptExcerpts = [],
+    dashboard = '',
+    maxChars = 600,
+    extra = '',
+} = {}) {
+    const limit = Math.max(120, Math.trunc(Number(maxChars) || 600));
+    const extraLine = String(extra || '').trim();
+    const noteLines = (Array.isArray(notes) ? notes : [])
+        .map((note) => formatNoteForDream(note))
+        .join('\n');
+    const excerptLines = (Array.isArray(transcriptExcerpts) ? transcriptExcerpts : [])
+        .filter((item) => item && String(item.text || '').trim())
+        .map((item) => `【第${Math.trunc(Number(item.from) || 0) + 1}-${Math.trunc(Number(item.to) || 0) + 1}楼】${String(item.text).trim()}`)
+        .join('\n');
+    const dashText = Array.isArray(dashboard) ? dashboard.join('\n') : String(dashboard || '');
+
+    return [
+        '【这次要做什么】',
+        '你要对着聊天原文校对自己写的记忆笔记，然后把该长期记住的东西整理成一份「当前状态」。',
+        '记忆是给之后续写用的提醒，不是给读者看的总结。',
+        '',
+        '【怎么校对】',
+        '逐条看下面的笔记，和原文对照：',
+        '· 记错了（地点、人物、因果、状态）→ 改成原文写的样子；',
+        '· 两三条说的是同一件事 → 合成一条；',
+        '· 原文里根本没有、或已经被后面剧情作废的 → 删掉；',
+        '· 原文里明确出现过、笔记却漏了的（决定、承诺、未解线索）→ 用 fix 把最相关的那条补全（不新增条目）；',
+        '拿不准的不要改：保持原样比改错好。',
+        '',
+        '【输出第一块：CORRECTIONS】',
+        '一行一条，没有要改的就留空。只有三种写法：',
+        '  fix <id> | <字段> | <新值>     字段可取 kind/time/place/who/what/out/quote/clue/imp',
+        '  drop <id>',
+        '  merge <id1>+<id2>             把第二条并进第一条',
+        '  confirm <id> [<id2> …]        核对过、不用改的笔记（不写这一行它就一直是未校对状态）',
+        '样例：',
+        '  fix n12-0 | place | 清风苑二楼',
+        '  drop n12-2',
+        '  confirm n12-1 n12-3',
+        '',
+        '【输出第二块：DASHBOARD】',
+        `把「当前状态」整份重写（不是追加），合计不超过 ${limit} 字，只写现在这一刻：`,
+        '当前在做什么、下一步打算、已经验证过的规则（世界怎么运作 / 这家人怎么相处）、还没解决的事。',
+        '过期或已经解决的内容直接不要写。',
+        '',
+        '【严格按这两个标记分段，各自单独一行】',
+        '## CORRECTIONS',
+        '（这里写 corrections 行，没有就空着）',
+        '## DASHBOARD',
+        '（这里写重写后的当前状态）',
+        extraLine ? `【额外要求】${extraLine}` : '',
+        '【现有当前状态】',
+        dashText.trim() || '（空）',
+        '【现有笔记】',
+        noteLines || '（空）',
+        '【聊天原文片段】',
+        excerptLines || '（无）',
+    ].filter((line) => line !== '').join('\n');
+}
+
+/**
+ * 解析 dreaming 的输出。两块**互相独立**：一块写坏了不影响另一块落库。
+ *
+ * 标记容错：# CORRECTIONS / ## CORRECTIONS / 【CORRECTIONS】 / CORRECTIONS: 都认。
+ * corrections 行认不出就跳过（记进 skipped 由上层决定要不要提醒），绝不猜测。
+ * @param {unknown} raw
+ * @returns {{corrections:Array<object>, dashboard:string}}
+ */
+export function parseDreamOutput(raw) {
+    const source = String(raw ?? '')
+        .replace(/```[a-z]*\n?/gi, '')
+        .replace(/```/g, '');
+    if (!source.trim()) return { corrections: [], dashboard: '' };
+
+    const marker = /^[ \t]*(?:#{1,3}\s*|[【\[]\s*)?(CORRECTIONS|DASHBOARD)(?:\s*[】\]]|\s*[:：])?[ \t]*$/gim;
+    /** @type {{name:string, start:number}[]} */
+    const marks = [];
+    let match;
+    while ((match = marker.exec(source))) {
+        marks.push({ name: match[1].toUpperCase(), start: match.index + match[0].length });
+    }
+
+    const sliceBlock = (name) => {
+        const index = marks.findIndex((item) => item.name === name);
+        if (index < 0) return '';
+        const from = marks[index].start;
+        const nextMark = marks.slice(index + 1).find((item) => item.name !== name);
+        const to = nextMark
+            ? Math.max(from, source.lastIndexOf('\n', nextMark.start))
+            : source.length;
+        return source.slice(from, to).trim();
+    };
+
+    const correctionsBody = sliceBlock('CORRECTIONS');
+    const dashboard = sliceBlock('DASHBOARD');
+
+    /** @type {Array<object>} */
+    const corrections = [];
+    for (const line of correctionsBody.split(/\r?\n/)) {
+        const text = line.trim().replace(/^[-*·•]\s*/, '');
+        if (!text) continue;
+        if (/^fix\b/i.test(text)) {
+            const body = text.replace(/^fix\b\s*/i, '');
+            const parts = body.split('|').map((item) => item.trim());
+            if (parts.length < 3 || !parts[0]) continue;
+            corrections.push({ op: 'fix', id: parts[0], field: parts[1].toLowerCase(), value: parts.slice(2).join(' | ') });
+        } else if (/^drop\b/i.test(text)) {
+            const id = text.replace(/^drop\b\s*/i, '').split('|')[0].trim();
+            if (id) corrections.push({ op: 'drop', id });
+        } else if (/^confirm\b/i.test(text)) {
+            // 一句话确认一批：没改动的笔记也要能被标成"核对过"，否则永远 unconfirmed，
+            // 既不会被 promoteAndPrune 下推，又会在超限时被优先淘汰。
+            const ids = text.replace(/^confirm\b\s*/i, '')
+                .split('|')[0]
+                .split(/[\s,，、/／]+/)
+                .map((item) => item.trim())
+                .filter(Boolean);
+            if (ids.length) corrections.push({ op: 'confirm', ids });
+        } else if (/^merge\b/i.test(text)) {
+            const ids = text.replace(/^merge\b\s*/i, '').split('|')[0].split('+').map((item) => item.trim()).filter(Boolean);
+            if (ids.length >= 2) corrections.push({ op: 'merge', ids: ids.slice(0, 2) });
+        }
+    }
+
+    return { corrections, dashboard };
 }
 
 /**

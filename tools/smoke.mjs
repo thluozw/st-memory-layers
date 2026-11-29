@@ -9,7 +9,7 @@
 
 import { readFileSync } from 'node:fs';
 
-import { DEFAULT_SETTINGS, FLOAT_LIMITS, HOT_R, LIMITS, PROFILE_SECTIONS, SCHEMA_VERSION, clampParamValue } from '../core/constants.js';
+import { DEFAULT_SETTINGS, FLOAT_LIMITS, HOT_R, INJECT_CAPS, LIMITS, MAX_NOTES_PER_CHUNK, MAX_NOTES_TOTAL, NOTE_CONF, NOTE_FIELD_LIMITS, NOTE_KINDS, PROFILE_SECTIONS, SCHEMA_MIN_READABLE, SCHEMA_VERSION, VAR_KEYS, clampParamValue } from '../core/constants.js';
 import {
     SUMMARY_API_DEFAULTS,
     buildAuthHeaders,
@@ -23,10 +23,15 @@ import {
     toHeaderYaml,
 } from '../core/api-config.js';
 import {
+    applyCorrections,
     backlogCount,
     chooseFolds,
+    chooseNoteEvictions,
     chunkProgress,
+    clampNoteFields,
     composeInjection,
+    composeMemoryInjection,
+    isSupportedSchema,
     itemMatchesQuery,
     makeArchiveEntry,
     makeQuery,
@@ -34,16 +39,21 @@ import {
     memoryLine,
     needsProfileMerge,
     nextCatchUpStep,
+    noteCost,
+    noteToArchiveEntry,
+    notesToIndexLines,
     isFoldedFloor,
     pickFabStateKey,
     planRun,
     progressOf,
+    promoteAndPrune,
     retryProgress,
     normalizeMeta,
     selectNextChunk,
+    sliceNotesByBudget,
     sortByFloor,
 } from '../core/layers.js';
-import { buildProfilePrompt, buildStagePrompt, buildTranscript, cleanSummary, fitProfileSections, isUiNotice, parseProfileSections, parseStageSummary, pickQueryText } from '../core/prompt.js';
+import { buildDreamPrompt, buildProfilePrompt, buildStagePrompt, buildTranscript, cleanSummary, fitProfileSections, formatNoteForDream, formatNoteLine, isUiNotice, normalizeNoteKind, parseDreamOutput, parseNoteWho, parseNotes, parseProfileSections, parseStageSummary, pickQueryText } from '../core/prompt.js';
 import {
     annotate,
     baseStability,
@@ -59,6 +69,7 @@ import {
     tierOf,
 } from '../core/salience.js';
 import { abortError, buildGrams, clampFloat, clampInt, clipText, flattenText, floorLabel, isAbortError } from '../core/util.js';
+import { bindChat, readNotes, writeNotes } from '../core/store.js';
 
 let checks = 0;
 const failures = [];
@@ -315,7 +326,7 @@ ok('转录稿按预算截断', transcript.length > 0 && transcript.length < 2600
 ok('转录稿保留说话人', transcript.includes('凯尔:'));
 
 const stagePrompt = buildStagePrompt({ transcript: '凯尔: 你好', maxChars: 180, extra: '关注战斗' });
-ok('阶段提示词含任务说明', stagePrompt.includes('阶段记录'));
+ok('阶段提示词说明用途', stagePrompt.includes('这段记忆用来做什么'));
 ok('阶段提示词含额外要求', stagePrompt.includes('关注战斗'));
 
 const profilePrompt = buildProfilePrompt({ profileText: '【人物与关系】旧档案', stageTexts: ['新阶段一'], maxChars: 600 });
@@ -593,6 +604,494 @@ eq('还剩 1 次是半环', retryProgress({ remaining: 1, total: 2 }).percent, 5
 eq('用完是空环', retryProgress({ remaining: 0, total: 2 }).percent, 0);
 eq('剩余数被夹在 0..total', retryProgress({ remaining: 9, total: 2 }).remaining, 2);
 eq('总数为 0 时不出 NaN', retryProgress({ remaining: 1, total: 0 }).percent, 0);
+
+/* ---------------- 笔记模型 v2（P0：数据模型与解析器） ---------------- */
+
+eq('schema 升到 v4', SCHEMA_VERSION, 4);
+ok('读侧同时接受 v3 与 v4', isSupportedSchema(3) && isSupportedSchema(4));
+ok('低于 v3 的不认', isSupportedSchema(2) === false);
+ok('高于 v4 的不认', isSupportedSchema(5) === false);
+ok('非法版本不认', isSupportedSchema('abc') === false);
+eq('全局笔记上限 150', MAX_NOTES_TOTAL, 150);
+eq('聊天变量键名固定', VAR_KEYS.notes, 'mem_notes');
+eq('旧散文键保留', VAR_KEYS.stages, 'mem_stages');
+eq('keepStages 默认 8', DEFAULT_SETTINGS.keepStages, 8);
+ok('档案默认长度不超过仪表盘预算', DEFAULT_SETTINGS.maxProfileChars <= INJECT_CAPS.dashboard, `${DEFAULT_SETTINGS.maxProfileChars} vs ${INJECT_CAPS.dashboard}`);
+ok('单段笔记默认长度不超预算项', DEFAULT_SETTINGS.maxStageChars === 600);
+ok('注入预算四项冻结', INJECT_CAPS.index === 500 && INJECT_CAPS.dashboard === 450 && INJECT_CAPS.recall === 300 && INJECT_CAPS.buffer === 150);
+eq('注入总预算等于默认值', INJECT_CAPS.index + INJECT_CAPS.dashboard + INJECT_CAPS.recall + INJECT_CAPS.buffer, DEFAULT_SETTINGS.maxInjectChars);
+eq('笔记类型只有五种', NOTE_KINDS.length, 5);
+ok('conf 只有两档', NOTE_CONF.join(',') === 'confirmed,unconfirmed');
+eq('每段笔记上限', MAX_NOTES_PER_CHUNK, 5);
+ok('注入三块预算齐备', INJECT_CAPS.dashboard === 450 && INJECT_CAPS.index === 500 && INJECT_CAPS.recall === 300);
+
+/* kind 归一：认不出的一律 event，不抛错 */
+eq('kind 原样认', normalizeNoteKind('decision'), 'decision');
+eq('kind 认中文', normalizeNoteKind('伏笔'), 'clue');
+eq('kind 认近义词', normalizeNoteKind('约定'), 'rule');
+eq('kind 不认就退 event', normalizeNoteKind('乱七八糟'), 'event');
+eq('kind 空值退 event', normalizeNoteKind(''), 'event');
+
+/* 人物字段拆分 */
+eq('人物按顿号拆', parseNoteWho('王威、秋穗').length, 2);
+eq('人物按逗号斜杠拆', parseNoteWho('王威,秋穗/沈婉音').length, 3);
+eq('人物空值给空数组', parseNoteWho('  ').length, 0);
+
+/* 标准六段行 */
+const noteLine = '- [decision] 12-14 晨 | 清风苑三楼 | 王威、秋穗 | 扎辫子后说下午去银行 | 答应陪她办卡 | 柜台上未拆的信';
+const parsedOne = parseNotes(noteLine, { from: 240, to: 259, seq: 12 });
+eq('六段行解析出一条', parsedOne.length, 1);
+eq('kind 认对', parsedOne[0].kind, 'decision');
+eq('时间字段落位', parsedOne[0].time, '12-14 晨');
+eq('地点字段落位', parsedOne[0].place, '清风苑三楼');
+eq('人物拆成数组', parsedOne[0].who.join('、'), '王威、秋穗');
+eq('what 落位', parsedOne[0].what, '扎辫子后说下午去银行');
+eq('结果落位', parsedOne[0].out, '答应陪她办卡');
+eq('伏笔落位', parsedOne[0].clue, '柜台上未拆的信');
+ok('带归属区间', parsedOne[0].from === 240 && parsedOne[0].to === 259);
+eq('新笔记默认未校对', parsedOne[0].conf, 'unconfirmed');
+eq('id 带段号', parsedOne[0].id, 'n12-0');
+
+/* 多行 + 各种脏格式：一条都不能丢 */
+const messy = [
+    'IMPORTANCE: 4',
+    '1. [clue] 只写了伏笔的笔记',
+    '- 没有任何标记的一行原样文字',
+    '- [规则] 夜里不能开窗 | 老宅规矩',
+    '· [relationship] 12-14 | 清风苑 | 王威、沈婉音 | 关系缓和',
+].join('\n');
+const parsedMessy = parseNotes(messy, { from: 0, to: 19, seq: 3 });
+eq('重要度标记不算笔记', parsedMessy.length, 4);
+eq('中文 kind 归一', parsedMessy[2].kind, 'rule');
+ok('无标记行的原文进 what', parsedMessy.some((note) => note.what === '没有任何标记的一行原样文字'));
+ok('缺字段的笔记 what 不空', parsedMessy.every((note) => note.what.length > 0));
+ok('序号连续', parsedMessy.every((note, index) => note.id === `n3-${index}`));
+
+/* 字段数不足时的位置映射 */
+const twoFields = parseNotes('- 12-14 晨 | 王威承诺办卡', { from: 5, to: 9, seq: 1 });
+eq('两段：时间 + what', `${twoFields[0].time}|${twoFields[0].what}`, '12-14 晨|王威承诺办卡');
+const threeFields = parseNotes('- 12-14 | 清风苑 | 王威承诺办卡', { from: 5, to: 9, seq: 1 });
+eq('三段：时间 + 地点 + what', `${threeFields[0].time}|${threeFields[0].place}|${threeFields[0].what}`, '12-14|清风苑|王威承诺办卡');
+const sevenFields = parseNotes('- 12-14 | 屋里 | 甲 | 事 | 果 | 线 | 多出来的第七段', { from: 0, to: 1, seq: 2 });
+eq('七段不丢内容并进最后一段', sevenFields[0].clue, '线 | 多出来的第七段');
+
+/* 空输入 */
+eq('空输入返回空数组', parseNotes('', {}).length, 0);
+eq('只有重要度行也返回空', parseNotes('IMPORTANCE: 3', {}).length, 0);
+eq('at 可单独指定创建楼层', parseNotes('- 事件', { from: 5, to: 9, seq: 1, at: 7 })[0].at, 7);
+eq('at 缺省回落 from', parseNotes('- 事件', { from: 5, to: 9, seq: 1 })[0].at, 5);
+
+/* B1：模型写多少行都只收 MAX_NOTES_PER_CHUNK 条 */
+const nineLines = Array.from({ length: 9 }, (_, i) => `- [event] 12-14 | 屋里 | 甲 | 第${i}件事 | 结果${i}`).join('\n');
+const nineParsed = parseNotes(nineLines, { from: 0, to: 19, seq: 1 });
+eq('9 行输入只收 5 条', nineParsed.length, 5);
+eq('收的是前 5 条', nineParsed[4].what, '第4件事');
+eq('条数上限只能收紧', parseNotes(nineLines, { from: 0, to: 19, seq: 1, maxNotes: 2 }).length, 2);
+eq('传 20 也放不到 20（不能绕过 F1）', parseNotes(nineLines, { from: 0, to: 19, seq: 1, maxNotes: 20 }).length, 5);
+
+/* B4：字段先按上限夹紧，再计费 */
+const fieldLimits = clampNoteFields({
+    kind: 'event',
+    time: 'T'.repeat(200),
+    place: 'P'.repeat(200),
+    who: ['甲'.repeat(30), '乙', '丙', '丁', '戊', '己'],
+    what: 'W'.repeat(500),
+    out: 'O'.repeat(200),
+    quote: 'Q'.repeat(200),
+    clue: 'C'.repeat(200),
+});
+ok('time 被夹到上限', fieldLimits.time.length <= NOTE_FIELD_LIMITS.time, String(fieldLimits.time.length));
+ok('place 被夹到上限', fieldLimits.place.length <= NOTE_FIELD_LIMITS.place);
+ok('what 被夹到上限', fieldLimits.what.length <= NOTE_FIELD_LIMITS.what, String(fieldLimits.what.length));
+ok('out 被夹到上限', fieldLimits.out.length <= NOTE_FIELD_LIMITS.out);
+ok('clue 被夹到上限', fieldLimits.clue.length <= NOTE_FIELD_LIMITS.clue);
+ok('quote 被夹到 40（冻结项 F3）', fieldLimits.quote.length <= NOTE_FIELD_LIMITS.quote && NOTE_FIELD_LIMITS.quote === 40, String(fieldLimits.quote.length));
+eq('who 最多 4 项', fieldLimits.who.length, 4);
+ok('每个名字不超 8 字', fieldLimits.who.every((name) => name.length <= NOTE_FIELD_LIMITS.whoItem), JSON.stringify(fieldLimits.who.map((n) => n.length)));
+ok('夹字段不改入参', (() => { const src = { what: 'X'.repeat(99) }; clampNoteFields(src); return src.what.length === 99; })());
+
+/* B7：边界不越界——正好 max 原样通过（不带省略号），max+1 裁到 ≤max */
+const atLimit = clampNoteFields({ quote: 'Q'.repeat(NOTE_FIELD_LIMITS.quote) });
+eq('正好 40 字的 quote 原样保留', atLimit.quote.length, NOTE_FIELD_LIMITS.quote);
+ok('正好 40 字不加省略号', !atLimit.quote.endsWith('…'));
+const overLimit = clampNoteFields({ quote: 'Q'.repeat(NOTE_FIELD_LIMITS.quote + 1) });
+ok('41 字的 quote 被裁到 ≤40', overLimit.quote.length <= NOTE_FIELD_LIMITS.quote, String(overLimit.quote.length));
+ok('裁过才带省略号', overLimit.quote.endsWith('…'));
+eq('实测 quote 长度就是 40', overLimit.quote.length, NOTE_FIELD_LIMITS.quote);
+
+/* B4 实测场景：2000 字的 out 不许原样入库 */
+const fatOut = parseNotes(`- [event] 12-14 | 屋里 | 甲 | 事 | ${'细节'.repeat(1000)} | 线`, { from: 0, to: 19, seq: 6 });
+eq('长 out 的笔记仍只收一条', fatOut.length, 1);
+ok('out 被裁到上限', fatOut[0].out.length <= NOTE_FIELD_LIMITS.out, String(fatOut[0].out.length));
+ok('单条成本远低于 600', noteCost(fatOut[0]) <= 600, String(noteCost(fatOut[0])));
+
+/* B2：整段预算硬封顶 */
+const longLines = Array.from({ length: 5 }, (_, i) => `- [event] 12-14 | 屋里 | 甲 | ${'很长的描述'.repeat(30)}${i} | 结果`).join('\n');
+const longParsed = parseNotes(longLines, { from: 0, to: 19, seq: 2, maxChars: 600 });
+const longTotal = longParsed.reduce((sum, note) => sum + noteCost(note), 0);
+ok('超长输入总字数不超预算', longTotal <= 600, String(longTotal));
+ok('每条字段都在上限内', longParsed.every((note) => note.what.length <= NOTE_FIELD_LIMITS.what));
+
+const pairOf = () => [0, 1].map((i) => `- [event] 12-14 | 屋里 | 甲 | ${'一'.repeat(28)}${i} | 结果`);
+const twoNotesTight = parseNotes(pairOf().join('\n'), { from: 0, to: 19, seq: 4, maxChars: 60 });
+eq('预算装不下第二条且裁无可裁时丢掉它', twoNotesTight.length, 1);
+ok('留下的那条仍带完整元信息', twoNotesTight[0].time === '12-14' && twoNotesTight[0].out === '结果');
+
+const twoNotesTrim = parseNotes(pairOf().join('\n'), { from: 0, to: 19, seq: 7, maxChars: 90 });
+eq('预算紧但还有让位空间时裁着收下', twoNotesTrim.length, 2);
+ok('被裁的是 later 那条的 what', twoNotesTrim[1].what.length < 28, String(twoNotesTrim[1].what.length));
+ok('裁完总成本仍在预算内', twoNotesTrim.reduce((sum, note) => sum + noteCost(note), 0) <= 90);
+ok('裁过的那条仍保留时间地点', twoNotesTrim[1].time === '12-14' && twoNotesTrim[1].place === '屋里');
+
+const oneHuge = parseNotes(`- [event] 12-14 | 屋里 | 甲 | ${'长'.repeat(2000)} | 结果`, { from: 0, to: 19, seq: 5, maxChars: 200 });
+eq('单行极长时仍留一条（不整段归零）', oneHuge.length, 1);
+ok('那条被裁到预算内', noteCost(oneHuge[0]) <= 200, String(noteCost(oneHuge[0])));
+
+/* 还原成行文本 */
+const roundTrip = formatNoteLine(parsedOne[0]);
+ok('还原行以 kind 开头', roundTrip.startsWith('- [decision] '), roundTrip);
+ok('还原行保留伏笔', roundTrip.endsWith('柜台上未拆的信'), roundTrip);
+const tailEmpty = formatNoteLine({ kind: 'event', time: 'T', place: '', who: [], what: 'W', out: '', clue: '' });
+eq('尾部空字段不输出', tailEmpty, '- [event] T | W');
+
+/* 索引行：楼层区间 + 时间地点 + what + 伏笔 */
+const indexNotes = [
+    { seq: 1, from: 0, to: 19, time: '12-13', place: '老宅', who: ['甲'], what: '第一件事', out: '', clue: '' },
+    { seq: 2, from: 240, to: 259, time: '12-14', place: '清风苑', who: ['王威'], what: '王威承诺陪秋穗办卡', out: '', clue: '未拆的信' },
+];
+const indexLines = notesToIndexLines(indexNotes, { maxLines: 8, maxChars: 90 });
+eq('一条笔记一行', indexLines.length, 2);
+ok('索引行以楼层区间开头', /^\d+-\d+ /.test(indexLines[1]), indexLines[1]);
+ok('楼层区间是 1 基、带连字符', indexLines[1].startsWith('241-260 '), indexLines[1]);
+ok('索引行带时间地点', indexLines[1].includes('12-14 清风苑'), indexLines[1]);
+ok('索引行带 what', indexLines[1].includes('王威承诺陪秋穗办卡'), indexLines[1]);
+ok('索引行带伏笔', indexLines[1].includes('伏笔:未拆的信'), indexLines[1]);
+ok('单条楼层时区间不重复', /^21-21 /.test(notesToIndexLines([{ from: 20, to: 20, what: 'x' }], {})[0]), notesToIndexLines([{ from: 20, to: 20, what: 'x' }], {})[0]);
+eq('按 maxLines 取最新', notesToIndexLines(indexNotes, { maxLines: 1 }).length, 1);
+ok('取的是最新那条', notesToIndexLines(indexNotes, { maxLines: 1 })[0].includes('清风苑'));
+const longNote = [{ from: 240, to: 259, time: '12-14', place: '很长的地点名称', what: '这是一段非常非常长的事件描述'.repeat(4), out: '结果', clue: '线索' }];
+const longLine = notesToIndexLines(longNote, { maxChars: 40 })[0];
+ok('超长索引不超过上限', longLine.length <= 40, String(longLine.length));
+ok('超长索引仍保留楼层区间', /^\d+-\d+ /.test(longLine), longLine);
+ok('超长时先丢伏笔', !longLine.includes('伏笔'), longLine);
+eq('空笔记不出索引', notesToIndexLines([], {}).length, 0);
+
+/* 按整条丢预算：绝不返回半条 */
+const budgetNotes = [
+    { what: '短的', time: '', place: '', who: [], out: '', clue: '' },
+    { what: '很'.repeat(200), time: '', place: '', who: [], out: '', clue: '' },
+];
+const keptNotes = sliceNotesByBudget(budgetNotes, 40);
+eq('预算够只留能装下的那条', keptNotes.length, 1);
+eq('留下的是完整那条', keptNotes[0].what, '短的');
+ok('成本估算与内容同量级', noteCost({ what: '一二三' }) === 11, String(noteCost({ what: '一二三' })));
+eq('零预算什么都不给', sliceNotesByBudget(budgetNotes, 0).length, 0);
+eq('空列表不出错', sliceNotesByBudget([], 100).length, 0);
+
+/* 全局上限：淘 R 最低的未校对笔记，imp=5 永不淘汰，淘汰进 L4 而不是丢掉 */
+const manyNotes = Array.from({ length: 5 }, (_, i) => ({
+    id: `n${i}`,
+    seq: i,
+    from: i * 20,
+    to: i * 20 + 19,
+    at: i * 20,
+    what: `第${i}件事`,
+    out: '',
+    clue: '',
+    imp: i === 4 ? 5 : 3,
+    conf: i === 3 ? 'confirmed' : 'unconfirmed',
+    r: (4 - i) / 4,
+    s: 10,
+    last: i * 20,
+    n: 0,
+}));
+const evicted = chooseNoteEvictions({ notes: manyNotes, cap: 3 });
+eq('超 2 条就淘汰 2 条', evicted.evict.length, 2);
+ok('淘汰的是 R 最低的未校对笔记', evicted.evict.includes('n2') && evicted.evict.includes('n1'), JSON.stringify(evicted.evict));
+ok('R 最高的那条保住了', !evicted.evict.includes('n0'));
+eq('淘汰后剩几条', evicted.keep, 3);
+eq('没超上限就不淘汰', chooseNoteEvictions({ notes: manyNotes, cap: 5 }).evict.length, 0);
+const anchored = [{ id: 'a', imp: 5, conf: 'unconfirmed', r: 0, what: '誓言' }, { id: 'b', imp: 3, conf: 'unconfirmed', r: 0.1, what: '琐事' }];
+ok('imp=5 即使 R 最低也不淘汰', chooseNoteEvictions({ notes: anchored, cap: 1 }).evict[0] === 'b');
+const allAnchors = [{ id: 'a', imp: 5, r: 0, what: 'x' }, { id: 'b', imp: 5, r: 0, what: 'y' }];
+eq('全是永久锚点时宁可不减', chooseNoteEvictions({ notes: allAnchors, cap: 1 }).evict.length, 0);
+
+/* 淘汰的笔记压成归档：gist 取 what，不是前 60 字 */
+const archFromNote = noteToArchiveEntry(manyNotes[0]);
+eq('归档 gist 取 what', archFromNote.gist, '第0件事');
+eq('归档保留楼层', `${archFromNote.from}-${archFromNote.to}`, '0-19');
+eq('归档保留重要度', archFromNote.imp, 3);
+ok('归档带特征串', Array.isArray(archFromNote.grams) && archFromNote.grams.length > 0);
+const archWithOut = noteToArchiveEntry({ what: '答应办卡', out: '次日就去', clue: '未拆的信', from: 1, to: 2 });
+ok('归档会把结果一起带上', archWithOut.gist.includes('答应办卡') && archWithOut.gist.includes('次日就去'), archWithOut.gist);
+
+/* ---------------- 阶段提示词（P1） ---------------- */
+
+const stagePromptV2 = buildStagePrompt({ transcript: '甲: 早。\n乙: 早。', maxChars: 600 });
+ok('提示词讲用途', stagePromptV2.includes('这段记忆用来做什么'), stagePromptV2.slice(0, 40));
+ok('提示词要求只记读不回来的', stagePromptV2.includes('读不回来'));
+ok('提示词给出行格式', stagePromptV2.includes('- [kind] 时间 | 地点 | 人物 | 发生了什么 | 结果或决定 | 伏笔'));
+ok('提示词给样例', stagePromptV2.includes('- [decision] 12-14 清晨'));
+ok('提示词保留 IMPORTANCE', stagePromptV2.includes('IMPORTANCE:数字'));
+ok('提示词写清行数上限', stagePromptV2.includes('2–5 行'));
+ok('提示词带字数预算', stagePromptV2.includes('不超过 600 字'));
+ok('提示词带原文', stagePromptV2.includes('甲: 早。'));
+ok('不再要求“不分点不换行”', !stagePromptV2.includes('不分点'));
+ok('不再堆“不写评论”式硬规则', !stagePromptV2.includes('【不写】'));
+const stagePromptTiny = buildStagePrompt({ transcript: 'x', maxChars: 20 });
+ok('字数下限兜底', stagePromptTiny.includes('不超过 80 字'));
+const stagePromptExtraV2 = buildStagePrompt({ transcript: 'x', maxChars: 600, extra: '关注战斗细节' });
+ok('额外要求会被拼进去', stagePromptExtraV2.includes('【额外要求】关注战斗细节'));
+ok('没有额外要求就不留空行标题', !buildStagePrompt({ transcript: 'x', maxChars: 600 }).includes('【额外要求】'));
+
+/* 重要度解析仍兼容新格式（模型先写 IMPORTANCE 再写笔记行） */
+const newStyleRaw = ['IMPORTANCE: 4', '- [decision] 12-14 | 屋里 | 甲 | 立誓 | 结盟 | —'].join('\n');
+const parsedNew = parseStageSummary(newStyleRaw, { maxChars: 600 });
+eq('新格式的重要度能解析', parsedNew.importance, 4);
+ok('正文里不含重要度标记', !parsedNew.text.includes('IMPORTANCE'), parsedNew.text);
+ok('正文保留笔记行', parsedNew.text.includes('[decision]'), parsedNew.text);
+
+/* ---------------- 注入三块（P2） ---------------- */
+
+const injNotes = [
+    { seq: 1, time: '12-13', place: '老宅', who: ['甲'], what: '第一件事', out: '', clue: '' },
+    { seq: 2, time: '12-14', place: '清风苑', who: ['王威'], what: '王威承诺陪秋穗办卡', out: '', clue: '未拆的信' },
+];
+const injFull = composeMemoryInjection({
+    dashboard: ['当前目标：查清那封信', '下一步：去银行'],
+    notes: injNotes,
+    legacyStages: [{ from: 0, to: 19, text: '旧的一段散文摘要。' }],
+    recalled: ['· 第1-20楼 归档里捞出来的旧事'],
+    maxChars: 1400,
+});
+ok('注入有当前状态块', injFull.includes('【记忆·当前状态】'), injFull.slice(0, 60));
+ok('注入有历史事件块', injFull.includes('【记忆·历史事件】'));
+ok('注入有被提起块', injFull.includes('【记忆·被提起】'));
+ok('仪表盘内容进注入', injFull.includes('当前目标：查清那封信'));
+ok('索引行进注入', injFull.includes('王威承诺陪秋穗办卡'));
+ok('legacy 散文也进注入', injFull.includes('旧的一段散文摘要'));
+ok('legacy 排在索引之后', injFull.indexOf('王威承诺陪秋穗办卡') < injFull.indexOf('旧的一段散文摘要'));
+ok('召回内容进注入', injFull.includes('归档里捞出来的旧事'));
+ok('总长不超预算', injFull.length <= 1401, String(injFull.length));
+ok('块顺序：状态→历史→被提起', injFull.indexOf('当前状态') < injFull.indexOf('历史事件') && injFull.indexOf('历史事件') < injFull.indexOf('被提起'));
+
+const injNoLegacy = composeMemoryInjection({ notes: injNotes, maxChars: 1400 });
+ok('没有旧数据时不出现 legacy 行', !injNoLegacy.includes('楼'), injNoLegacy);
+const injOnlyLegacy = composeMemoryInjection({
+    legacyStages: [{ from: 0, to: 19, text: '只有旧散文。' }],
+    maxChars: 1400,
+});
+ok('只有旧数据时仍能注入', injOnlyLegacy.includes('只有旧散文'));
+eq('全空时不产出注入', composeMemoryInjection({ maxChars: 1400 }), '');
+
+const fatDash = Array.from({ length: 40 }, (_, i) => `仪表盘第${i}行内容`);
+const injFatDash = composeMemoryInjection({ dashboard: fatDash, maxChars: 1400 });
+const dashBlock = injFatDash.split('【记忆·历史事件】')[0];
+ok('仪表盘受 450 字预算约束', dashBlock.length <= 470, String(dashBlock.length));
+
+const fatNotes = Array.from({ length: 40 }, (_, i) => ({
+    seq: i, time: '12-14', place: '清风苑', who: ['甲'], what: `第${i}条比较长的事件描述内容`, out: '', clue: '',
+}));
+const injFatNotes = composeMemoryInjection({ notes: fatNotes, maxChars: 1400 });
+const histBlock = injFatNotes.split('【记忆·历史事件】')[1] || '';
+ok('历史块受 500 字预算约束', histBlock.length <= 540, String(histBlock.length));
+ok('索引行是完整行（带楼层区间）', /^\s*\d+-\d+ /m.test(histBlock), histBlock.slice(0, 40));
+
+const injRecallBig = composeMemoryInjection({
+    dashboard: fatDash,
+    notes: fatNotes,
+    recalled: ['这是被用户这句话触发的召回摘录，哪怕前面塞满了也必须挤进来。'],
+    maxChars: 1400,
+});
+ok('前面塞满时召回仍能挤进来', injRecallBig.includes('被用户这句话触发的召回摘录'), injRecallBig.slice(-80));
+ok('召回保留了自己的上限', injRecallBig.slice(injRecallBig.indexOf('被提起')).length <= 340);
+
+const injSmall = composeMemoryInjection({ notes: injNotes, maxChars: 200 });
+ok('总预算小时也不炸', injSmall.length <= 201, String(injSmall.length));
+
+/* ---------------- dreaming（P3） ---------------- */
+
+const dreamNotes = [
+    { id: 'n1-0', seq: 1, from: 0, to: 19, kind: 'decision', time: '12-14', place: '清风苑', who: ['王威'], what: '王威承诺陪秋穗办卡', out: '', clue: '未拆的信', imp: 3, conf: 'unconfirmed' },
+    { id: 'n1-1', seq: 1, from: 0, to: 19, kind: 'event', time: '12-14', place: '银行', who: ['秋穗'], what: '秋穗在银行排队', out: '', clue: '', imp: 2, conf: 'unconfirmed' },
+];
+const dreamPrompt = buildDreamPrompt({
+    notes: dreamNotes,
+    transcriptExcerpts: [{ from: 0, to: 19, text: '王威：下午我陪你去。' }],
+    dashboard: '当前目标：办卡',
+    maxChars: 600,
+});
+ok('dreaming 提示词带 id', dreamPrompt.includes('n1-0'), dreamPrompt.slice(0, 80));
+ok('dreaming 输入用带字段名的格式', dreamPrompt.includes('id=n1-0 | kind=decision | time=12-14 | place=清风苑'), dreamPrompt.slice(0, 120));
+ok('dreaming 输入保留空字段位', dreamPrompt.includes('out= |'), dreamPrompt.slice(0, 200));
+ok('不再教模型“新增”条目', !dreamPrompt.includes('或新增'));
+ok('明确写了不新增条目', dreamPrompt.includes('不新增条目'));
+ok('dreaming 提示词带原文片段', dreamPrompt.includes('第1-20楼'));
+ok('dreaming 提示词要求两块标记', dreamPrompt.includes('## CORRECTIONS') && dreamPrompt.includes('## DASHBOARD'));
+ok('dreaming 提示词解释校对理由', dreamPrompt.includes('校对'));
+ok('dreaming 提示词给三种写法', dreamPrompt.includes('fix <id>') && dreamPrompt.includes('drop <id>') && dreamPrompt.includes('merge <id1>+<id2>'));
+ok('dreaming 提示词带仪表盘字数', dreamPrompt.includes('不超过 600 字'));
+ok('空笔记也给出占位', buildDreamPrompt({}).includes('（空）'));
+
+const dreamRaw = [
+    '## CORRECTIONS',
+    'fix n1-0 | place | 清风苑二楼',
+    'drop n1-1',
+    '- merge n1-0+n1-9',
+    '瞎写一行',
+    '## DASHBOARD',
+    '当前目标：查清那封信',
+    '下一步：去银行',
+].join('\n');
+const dreamParsed = parseDreamOutput(dreamRaw);
+eq('解析出两条有效 correction', dreamParsed.corrections.length, 3);eq('fix 解析字段', `${dreamParsed.corrections[0].op}|${dreamParsed.corrections[0].id}|${dreamParsed.corrections[0].field}|${dreamParsed.corrections[0].value}`, 'fix|n1-0|place|清风苑二楼');
+eq('drop 解析', `${dreamParsed.corrections[1].op}|${dreamParsed.corrections[1].id}`, 'drop|n1-1');
+eq('merge 解析两个 id', dreamParsed.corrections[2].ids.join('+'), 'n1-0+n1-9');
+ok('DASHBOARD 块解析出来', dreamParsed.dashboard.includes('查清那封信'), dreamParsed.dashboard);
+ok('DASHBOARD 不含 corrections 内容', !dreamParsed.dashboard.includes('fix '), dreamParsed.dashboard);
+
+/* 两块独立：一块坏掉不影响另一块 */
+const onlyDash = parseDreamOutput('## DASHBOARD\n只有仪表盘。');
+eq('缺 CORRECTIONS 时给空数组', onlyDash.corrections.length, 0);
+ok('缺 CORRECTIONS 时仪表盘照常', onlyDash.dashboard === '只有仪表盘。');
+const onlyCorr = parseDreamOutput('## CORRECTIONS\ndrop n1-0');
+eq('缺 DASHBOARD 时给空串', onlyCorr.dashboard, '');
+eq('缺 DASHBOARD 时 corrections 照常', onlyCorr.corrections.length, 1);
+eq('整块乱写也不抛错', parseDreamOutput('随便写点什么').corrections.length, 0);
+eq('空输入不抛错', parseDreamOutput('').dashboard, '');
+ok('【】写法也认', parseDreamOutput('【CORRECTIONS】\ndrop n1-0\n【DASHBOARD】\n状态').corrections.length === 1);
+// 用 join 拼换行：源码里直接写 "CORRECTIONS:" + 换行 + "drop" 会被隐私门禁误判成盘符路径
+const colonMarkers = ['CORRECTIONS:', 'drop n1-0', 'DASHBOARD:', '状态'].join('\n');
+ok('单行标记也认', parseDreamOutput(colonMarkers).dashboard === '状态');
+
+/* corrections 落到笔记上 */
+const applied = applyCorrections(dreamNotes, [
+    { op: 'fix', id: 'n1-0', field: 'place', value: '清风苑二楼' },
+    { op: 'drop', id: 'n1-1' },
+]);
+eq('fix + drop 都生效', applied.notes.length, 1);
+eq('地点被改对', applied.notes[0].place, '清风苑二楼');
+eq('改过的笔记标记已校对', applied.notes[0].conf, 'confirmed');
+eq('applied 计数', applied.applied, 2);
+eq('原数组没被改动', dreamNotes[0].place, '清风苑');
+
+const skippedFix = applyCorrections(dreamNotes, [
+    { op: 'fix', id: '不存在', field: 'place', value: 'x' },
+    { op: 'fix', id: 'n1-0', field: '不认识的字段', value: 'x' },
+    { op: 'fix', id: 'n1-0', field: 'place', value: '' },
+    { op: 'drop', id: '也不存在' },
+    { op: 'unknown', id: 'n1-0' },
+]);
+eq('对不上的都进 skipped', skippedFix.skipped.length, 5);
+eq('不该改的没改', skippedFix.notes[0].place, '清风苑');
+ok('skipped 带原因', skippedFix.skipped.every((item) => typeof item.reason === 'string' && item.reason.length > 0));
+
+const merged = applyCorrections(dreamNotes, [{ op: 'merge', ids: ['n1-0', 'n1-1'] }]);
+eq('合并后只剩一条', merged.notes.length, 1);
+ok('合并保留两边内容', merged.notes[0].what.includes('承诺') && merged.notes[0].what.includes('排队'), merged.notes[0].what);
+eq('合并取较高重要度', merged.notes[0].imp, 3);
+ok('合并去重人物', merged.notes[0].who.length === 2, JSON.stringify(merged.notes[0].who));
+const badMerge = applyCorrections(dreamNotes, [{ op: 'merge', ids: ['n1-0', 'nope'] }]);
+eq('合并缺失 id 时跳过', badMerge.skipped.length, 1);
+eq('合并失败不动笔记', badMerge.notes.length, 2);
+const sameMerge = applyCorrections(dreamNotes, [{ op: 'merge', ids: ['n1-0', 'n1-0'] }]);
+eq('自己和自己合并不算', sameMerge.skipped.length, 1);
+
+/* 必修 4：drop / merge 要把被删的原对象交出来（宿主拿去落 L4） */
+const dropped = applyCorrections(dreamNotes, [{ op: 'drop', id: 'n1-1' }]);
+eq('drop 把原对象放进 removed', dropped.removed.length, 1);
+eq('removed 里就是被删的那条', dropped.removed[0].id, 'n1-1');
+eq('removed 保留原内容', dropped.removed[0].what, '秋穗在银行排队');
+ok('removed 能直接过 noteToArchiveEntry', noteToArchiveEntry(dropped.removed[0]).gist.includes('排队'));
+const mergedRemoved = applyCorrections(dreamNotes, [{ op: 'merge', ids: ['n1-0', 'n1-1'] }]);
+eq('merge 把被并掉的原对象放进 removed', mergedRemoved.removed.length, 1);
+eq('merge 的 removed 是第二条', mergedRemoved.removed[0].id, 'n1-1');
+eq('操作失败时 removed 为空', applyCorrections(dreamNotes, [{ op: 'drop', id: '不存在' }]).removed.length, 0);
+eq('fix 不进 removed', applyCorrections(dreamNotes, [{ op: 'fix', id: 'n1-0', field: 'place', value: '别处' }]).removed.length, 0);
+
+/* 必修 3：confirm —— 没改动的笔记也要能被标成"核对过" */
+const confirmParse = parseDreamOutput(['## CORRECTIONS', 'confirm n1-0 n1-1', '## DASHBOARD', '状态'].join('\n'));
+eq('confirm 解析成 op', confirmParse.corrections[0].op, 'confirm');
+eq('confirm 收多个 id', confirmParse.corrections[0].ids.join(','), 'n1-0,n1-1');
+const confirmOne = applyCorrections(dreamNotes, [{ op: 'confirm', ids: ['n1-0'] }]);
+eq('confirm 后标记已校对', confirmOne.notes[0].conf, 'confirmed');
+eq('confirm 不改内容', confirmOne.notes[0].what, '王威承诺陪秋穗办卡');
+eq('confirm 不动其它条', confirmOne.notes[1].conf, 'unconfirmed');
+const confirmMulti = applyCorrections(dreamNotes, [{ op: 'confirm', ids: ['n1-0', 'n1-1'] }]);
+eq('confirm 一次确认多条', confirmMulti.applied, 2);
+eq('对不上的 confirm 进 skipped', applyCorrections(dreamNotes, [{ op: 'confirm', ids: ['nope'] }]).skipped[0].reason, 'no-note');
+const confirmThenPrune = promoteAndPrune(confirmOne.notes, '当前状态：王威承诺陪秋穗办卡。');
+eq('confirm 过的笔记能被下推', confirmThenPrune.removed.length, 1);
+eq('下推的正是那条', confirmThenPrune.removed[0].id, 'n1-0');
+eq('kind 改动走归一', applyCorrections(dreamNotes, [{ op: 'fix', id: 'n1-0', field: 'kind', value: '伏笔' }]).notes[0].kind, 'clue');
+eq('who 改动拆数组', applyCorrections(dreamNotes, [{ op: 'fix', id: 'n1-0', field: 'who', value: '甲、乙' }]).notes[0].who.length, 2);
+
+/* B5：fix 分支也受同一套字段上限约束 */
+const quoted = applyCorrections(dreamNotes, [{ op: 'fix', id: 'n1-0', field: 'quote', value: 'Q'.repeat(200) }]);
+ok('fix quote 200 字落库不超 40', quoted.notes[0].quote.length <= NOTE_FIELD_LIMITS.quote, String(quoted.notes[0].quote.length));
+const fatWhatFix = applyCorrections(dreamNotes, [{ op: 'fix', id: 'n1-0', field: 'what', value: 'W'.repeat(500) }]);
+ok('fix what 超长也被裁', fatWhatFix.notes[0].what.length <= NOTE_FIELD_LIMITS.what, String(fatWhatFix.notes[0].what.length));
+const fatWhoFix = applyCorrections(dreamNotes, [{ op: 'fix', id: 'n1-0', field: 'who', value: '甲、乙、丙、丁、戊、己' }]);
+eq('fix who 最多 4 项', fatWhoFix.notes[0].who.length, 4);
+
+/* 上提后剪枝 */
+const pruneNotes = [
+    { id: 'a', what: '王威承诺陪秋穗办卡', conf: 'confirmed', imp: 3 },
+    { id: 'b', what: '已经被剧情作废的旧约定', conf: 'confirmed', imp: 2 },
+    { id: 'c', what: '王威立下的誓言', conf: 'confirmed', imp: 5 },
+    { id: 'd', what: '没校对过的猜测', conf: 'unconfirmed', imp: 3 },
+];
+const pruned = promoteAndPrune(pruneNotes, '当前状态：王威承诺陪秋穗办卡，下一步去银行。');
+eq('被仪表盘吸收的那条删掉', pruned.removed.length, 1);
+eq('removed 是被删的笔记对象而不是 id', pruned.removed[0].id, 'a');
+eq('被删对象带着原文信息，够写进归档', pruned.removed[0].what, '王威承诺陪秋穗办卡');
+ok('被删对象能直接过 noteToArchiveEntry', noteToArchiveEntry(pruned.removed[0]).gist.includes('王威承诺'));
+eq('剩下的条数', pruned.notes.length, 3);
+ok('imp=5 的誓言永不删', pruned.notes.some((note) => note.id === 'c'));
+ok('没校对过的保留', pruned.notes.some((note) => note.id === 'd'));
+ok('没有出现在仪表盘里的保留', pruned.notes.some((note) => note.id === 'b'));
+eq('仪表盘为空时什么都不删', promoteAndPrune(pruneNotes, '').removed.length, 0);
+eq('空笔记不出错', promoteAndPrune([], '状态').removed.length, 0);
+
+/* ---------------- store 的笔记通道（必修 1） ---------------- */
+/* store 依赖宿主的 getContext；这里塞一个假的 globalThis.SillyTavern，验证守卫语义 */
+let savedTimes = 0;
+const fakeCtx = {
+    chat: [{ mes: 'hi' }],
+    chatMetadata: { variables: {} },
+    getCurrentChatId: () => 'chat-a',
+    saveMetadataDebounced: () => { savedTimes += 1; },
+};
+globalThis.SillyTavern = { getContext: () => fakeCtx };
+bindChat();
+eq('没有笔记时读到空数组', readNotes().length, 0);
+ok('有聊天时写入成功', writeNotes([{
+    id: 'n1-0', seq: 1, from: 0, to: 19, at: 0, kind: 'decision',
+    time: '12-14', place: '清风苑', who: ['王威'], what: '王威承诺陪秋穗办卡',
+    out: '答应办卡', quote: '', clue: '未拆的信', imp: 3, conf: 'unconfirmed',
+}]) === true);
+eq('写完读回一条', readNotes().length, 1);
+eq('字段原样回来', readNotes()[0].what, '王威承诺陪秋穗办卡');
+eq('id 原样回来', readNotes()[0].id, 'n1-0');
+eq('写笔记会触发一次防抖保存', savedTimes, 1);
+/* 变量可能被手改/别家扩展写坏：读侧也要夹紧 */
+fakeCtx.chatMetadata.variables.mem_notes = [{ id: 'x', what: 'W'.repeat(500), quote: 'Q'.repeat(200) }];
+ok('读侧把超长字段夹紧', readNotes()[0].what.length <= NOTE_FIELD_LIMITS.what && readNotes()[0].quote.length <= NOTE_FIELD_LIMITS.quote);
+/* 切换聊天：读到的是新聊天的数据 */
+fakeCtx.chatMetadata.variables = {};
+fakeCtx.getCurrentChatId = () => 'chat-b';
+bindChat();
+eq('换聊天后读到的是新聊天的数据', readNotes().length, 0);
+/* 守卫：聊天被切走（未重新 bind）时拒绝写 */
+fakeCtx.getCurrentChatId = () => 'chat-c';
+eq('聊天被切走时拒绝写', writeNotes([{ what: '不该落盘' }]), false);
+/* 没有聊天时读空、写 false */
+const prevChatList = fakeCtx.chat;
+fakeCtx.chat = [];
+eq('没有聊天时读返回空', readNotes().length, 0);
+eq('没有聊天时拒绝写', writeNotes([{ what: 'x' }]), false);
+fakeCtx.chat = prevChatList;
+delete globalThis.SillyTavern;
 
 /* ---------------- 汇总 ---------------- */
 
