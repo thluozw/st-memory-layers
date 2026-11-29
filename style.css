@@ -1,0 +1,524 @@
+/* 分层记忆 —— 只用 stmem- 前缀，避免污染酒馆其他界面 */
+
+#stmem-drawer .stmem-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    align-items: center;
+    margin: 6px 0;
+}
+
+/* 顶部状态：放在最上面当"仪表盘"，比埋在中间好找 */
+#stmem-drawer .stmem-status {
+    margin: 8px 0;
+    padding: 6px 10px;
+    min-height: 1.2em;
+    font-size: 0.9em;
+    line-height: 1.5;
+    color: var(--SmartThemeBodyColor);
+    background: var(--SmartThemeBlurTintColor);
+    border-left: 3px solid var(--SmartThemeEmColor);
+    border-radius: 4px;
+    word-break: break-all;
+}
+
+/* 开关行：一行排开，窄屏自动换行且不挤成一团 */
+#stmem-drawer .stmem-toggles {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 18px;
+    align-items: center;
+    margin: 8px 0 10px;
+}
+
+#stmem-drawer .stmem-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+    gap: 10px 16px;
+    margin: 4px 0;
+    align-items: start;
+}
+
+#stmem-drawer .stmem-field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+    font-size: 0.9em;
+}
+
+/* 标签单行显示（超长省略 + title 提示），否则两行标签会把下面的输入框推得不对齐 */
+#stmem-drawer .stmem-field > span {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+#stmem-drawer .stmem-field.stmem-wide {
+    margin: 8px 0;
+}
+
+#stmem-drawer .stmem-number {
+    width: 100%;
+}
+
+#stmem-drawer .stmem-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin: 10px 0 12px;
+}
+
+/* 关键：中文默认允许逐字换行，flex 会把按钮宽度算成「一个字」，
+   于是出现一个按钮里竖排四个字。nowrap 才能拿到真实内容宽度。 */
+#stmem-drawer .stmem-actions .menu_button {
+    flex: 0 0 auto;
+    white-space: nowrap;
+    padding: 4px 12px;
+    min-height: 0;
+}
+
+#stmem-drawer .stmem-preview {
+    width: 100%;
+    font-size: 0.85em;
+    line-height: 1.45;
+    resize: vertical;
+    background: var(--SmartThemeBlurTintColor);
+    color: var(--SmartThemeBodyColor);
+}
+
+#stmem-drawer .stmem-hint {
+    display: block;
+    margin-top: 6px;
+    color: var(--SmartThemeQuoteColor);
+    font-size: 0.82em;
+    line-height: 1.5;
+}
+
+/* 总结模型面板 */
+
+/* 并进主面板后的折叠区块（<details>）：不能再用酒馆的 inline-drawer，
+   两个抽屉嵌套时点击事件会互相触发，把对方也点开点关。 */
+#stmem-drawer .stmem-subsection {
+    margin: 10px 0 4px;
+    border: 1px solid var(--SmartThemeBorderColor);
+    border-radius: 6px;
+    padding: 6px 10px;
+    background: var(--SmartThemeBlurTintColor);
+}
+
+#stmem-drawer .stmem-subsection > summary.stmem-subsection-title {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: baseline;
+    cursor: pointer;
+    list-style: none;
+    font-size: 0.95em;
+    padding: 2px 0;
+}
+
+#stmem-drawer .stmem-subsection > summary.stmem-subsection-title::-webkit-details-marker {
+    display: none;
+}
+
+#stmem-drawer .stmem-subsection > summary.stmem-subsection-title::before {
+    content: '▸';
+    color: var(--SmartThemeQuoteColor);
+}
+
+#stmem-drawer .stmem-subsection[open] > summary.stmem-subsection-title::before {
+    content: '▾';
+}
+
+#stmem-drawer .stmem-subsection-hint {
+    color: var(--SmartThemeQuoteColor);
+    font-size: 0.8em;
+    font-weight: normal;
+}
+
+#stmem-drawer .stmem-subsection-body {
+    padding-top: 6px;
+}
+
+#stmem-api-drawer .stmem-inline {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+}
+
+#stmem-api-drawer .stmem-inline > input {
+    flex: 1 1 auto;
+    min-width: 0;
+}
+
+#stmem-api-drawer .stmem-inline > .menu_button {
+    flex: 0 0 auto;
+    white-space: nowrap;
+}
+
+#stmem-api-drawer .stmem-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+    gap: 8px 14px;
+    margin: 8px 0;
+}
+
+#stmem-api-drawer .stmem-field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin: 6px 0;
+    font-size: 0.92em;
+}
+
+#stmem-api-drawer .stmem-field.stmem-wide {
+    margin: 8px 0;
+}
+
+#stmem-api-drawer .stmem-actions {
+    display: flex;
+    gap: 8px;
+    margin: 10px 0 6px;
+}
+
+#stmem-api-drawer .stmem-status {
+    margin: 6px 0;
+    min-height: 1.2em;
+    font-size: 0.9em;
+    color: var(--SmartThemeEmColor);
+    word-break: break-all;
+}
+
+#stmem-api-drawer .stmem-hint {
+    display: block;
+    margin-top: 6px;
+    color: var(--SmartThemeQuoteColor);
+    font-size: 0.82em;
+    line-height: 1.5;
+}
+
+/* ------------------------------------------------------------------ */
+/* 悬浮按钮（右下角常驻状态 + 常用项面板）                              */
+/* ------------------------------------------------------------------ */
+
+.stmem-fab {
+    position: fixed;
+    /* 右下角常被别的扩展占据（实测有固定在 bottom/right:16、z-index:9000 的监控面板，
+       而且它会自己变大）。默认抬到它上方，并且支持拖动 + 双击复位。 */
+    right: 18px;
+    bottom: 120px;
+    z-index: 4000;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 8px;
+    font-size: 0.85em;
+    line-height: 1.4;
+    touch-action: none;
+}
+
+.stmem-fab-dragging {
+    cursor: grabbing;
+}
+
+.stmem-fab-dragging .stmem-fab-btn {
+    transform: scale(1.04);
+}
+
+.stmem-fab-btn {
+    position: relative;
+    width: 46px;
+    height: 46px;
+    padding: 3px;
+    border: none;
+    border-radius: 50%;
+    background: var(--SmartThemeBlurTintColor);
+    box-shadow: 0 2px 10px rgba(0, 0, 0, 0.45);
+    cursor: grab;
+    transition: transform 0.15s ease, box-shadow 0.15s ease;
+}
+
+/* 运行中它是"停止"按钮，光标要像按钮 */
+.stmem-fab.is-run .stmem-fab-btn,
+.stmem-fab.is-retry .stmem-fab-btn {
+    cursor: pointer;
+}
+
+.stmem-fab-btn:hover {
+    transform: translateY(-1px);
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.55);
+}
+
+.stmem-fab-btn svg {
+    display: block;
+    width: 40px;
+    height: 40px;
+}
+
+/* 状态配色：只换 --stmem-fab-color，环、图标、数字都跟着走。
+   idle 浅青绿 / run 绿 / retry·cool 黄 / failed 红 / off 灰 */
+.stmem-fab {
+    --stmem-fab-color: #4ec9b0;
+}
+
+.stmem-fab.is-idle { --stmem-fab-color: #4ec9b0; }
+.stmem-fab.is-run { --stmem-fab-color: #48c774; }
+.stmem-fab.is-retry { --stmem-fab-color: #e0b34d; }
+.stmem-fab.is-cool { --stmem-fab-color: #e0b34d; }
+.stmem-fab.is-failed { --stmem-fab-color: #e35d5d; }
+.stmem-fab.is-off { --stmem-fab-color: #8a8a8a; opacity: 0.55; }
+
+.stmem-fab-track {
+    fill: none;
+    stroke: var(--SmartThemeBorderColor);
+    stroke-width: 3;
+}
+
+/* 进度弧：按"离下一次可总结还有多近"增长；关掉自动整理时是满圈 */
+.stmem-fab-arc {
+    fill: none;
+    stroke: var(--stmem-fab-color);
+    stroke-width: 3;
+    stroke-linecap: round;
+    transition: stroke-dasharray 0.4s ease, stroke 0.2s ease;
+}
+
+.stmem-fab.is-run .stmem-fab-arc {
+    display: none;
+}
+
+/* 跑起来时换成"缺口环"旋转，而不是进度环 */
+.stmem-fab-spinner {
+    display: none;
+    transform-origin: 20px 20px;
+    transform-box: view-box;
+    animation: stmem-fab-rotate 1.15s linear infinite;
+}
+
+.stmem-fab-gap-arc {
+    fill: none;
+    stroke: var(--stmem-fab-color);
+    stroke-width: 3;
+    stroke-linecap: round;
+}
+
+.stmem-fab.is-run .stmem-fab-spinner {
+    display: block;
+}
+
+/* 中心图标：默认三层堆叠；跑起来换成停止方块；等待重试换成次数数字 */
+.stmem-fab-glyph rect {
+    fill: var(--stmem-fab-color);
+    opacity: 0.9;
+}
+
+.stmem-fab-stop {
+    display: none;
+    fill: var(--stmem-fab-color);
+}
+
+.stmem-fab.is-run .stmem-fab-stop {
+    display: block;
+}
+
+.stmem-fab.is-run .stmem-fab-glyph,
+.stmem-fab.is-retry .stmem-fab-glyph {
+    display: none;
+}
+
+.stmem-fab-num {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--stmem-fab-color);
+    font-size: 15px;
+    font-weight: 600;
+    line-height: 1;
+    font-variant-numeric: tabular-nums;
+    pointer-events: none;
+}
+
+.stmem-fab-num[hidden] {
+    display: none;
+}
+
+/* 冷却：圆点呼吸（不再显示数字，数字只属于"正在等重试"那一段） */
+.stmem-fab.is-cool .stmem-fab-arc {
+    animation: stmem-fab-breathe 1.7s ease-in-out infinite;
+}
+
+.stmem-fab.is-off .stmem-fab-glyph rect {
+    fill: var(--stmem-fab-color);
+}
+
+.stmem-fab-badge {
+    position: absolute;
+    top: -3px;
+    right: -3px;
+    min-width: 17px;
+    height: 17px;
+    padding: 0 4px;
+    border-radius: 9px;
+    background: var(--SmartThemeEmColor);
+    color: #fff;
+    font-size: 0.72em;
+    line-height: 17px;
+    text-align: center;
+    font-variant-numeric: tabular-nums;
+}
+
+.stmem-fab-panel {
+    width: 268px;
+    padding: 10px 12px;
+    border: 1px solid var(--SmartThemeBorderColor);
+    border-radius: 10px;
+    background: var(--SmartThemeBlurTintColor);
+    box-shadow: 0 6px 22px rgba(0, 0, 0, 0.5);
+    backdrop-filter: blur(6px);
+}
+
+.stmem-fab-panel[hidden] {
+    display: none;
+}
+
+.stmem-fab-head {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    margin-bottom: 8px;
+}
+
+.stmem-fab-title {
+    font-size: 1em;
+    font-weight: 600;
+}
+
+.stmem-fab-sub {
+    color: var(--SmartThemeQuoteColor);
+    font-size: 0.86em;
+    word-break: break-all;
+}
+
+/* 迷你柱状图：各层条目数量 */
+.stmem-fab-bars {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    margin-bottom: 9px;
+}
+
+.stmem-fab-bar {
+    display: grid;
+    grid-template-columns: 2.2em 1fr 2em;
+    gap: 6px;
+    align-items: center;
+    font-size: 0.84em;
+    color: var(--SmartThemeQuoteColor);
+}
+
+.stmem-fab-bar-label {
+    white-space: nowrap;
+}
+
+.stmem-fab-bar-track {
+    display: block;
+    height: 6px;
+    border-radius: 3px;
+    background: var(--SmartThemeBorderColor);
+    overflow: hidden;
+}
+
+.stmem-fab-bar-track > i {
+    display: block;
+    height: 100%;
+    border-radius: 3px;
+    background: var(--SmartThemeEmColor);
+    transition: width 0.3s ease;
+}
+
+.stmem-fab-bar[data-kind="profile"] .stmem-fab-bar-track > i {
+    background: #6ba8e8;
+}
+
+.stmem-fab-bar[data-kind="archive"] .stmem-fab-bar-track > i {
+    background: #8e8e8e;
+}
+
+.stmem-fab-bar-count {
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+    color: var(--SmartThemeBodyColor);
+}
+
+.stmem-fab-quick {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+    margin-bottom: 8px;
+}
+
+.stmem-fab-quick label {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+}
+
+.stmem-fab-quick span {
+    color: var(--SmartThemeQuoteColor);
+    font-size: 0.82em;
+    white-space: nowrap;
+}
+
+.stmem-fab-quick input {
+    width: 100%;
+    padding: 2px 6px;
+}
+
+.stmem-fab-toggles {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin-bottom: 9px;
+}
+
+.stmem-fab-toggles .checkbox_label {
+    font-size: 0.9em;
+}
+
+.stmem-fab-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+}
+
+.stmem-fab-actions .menu_button {
+    flex: 0 0 auto;
+    white-space: nowrap;
+    padding: 2px 10px;
+    font-size: 0.92em;
+}
+
+@keyframes stmem-fab-rotate {
+    from { transform: rotate(0deg); }
+    to { transform: rotate(360deg); }
+}
+
+@keyframes stmem-fab-breathe {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.3; }
+}
+
+@media (max-width: 760px) {
+    .stmem-fab {
+        right: 10px;
+        bottom: 58px;
+    }
+
+    .stmem-fab-panel {
+        width: 232px;
+    }
+}
+

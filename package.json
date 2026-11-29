@@ -1,0 +1,17 @@
+{
+    "name": "st-memory-layers",
+    "version": "0.15.0",
+    "private": true,
+    "description": "SillyTavern 四层记忆扩展（阶段总结写入聊天变量）",
+    "type": "module",
+    "license": "MIT",
+    "author": "thluozw",
+    "repository": {
+        "type": "git",
+        "url": "https://github.com/thluozw/st-memory-layers"
+    },
+    "scripts": {
+        "test": "node tools/smoke.mjs",
+        "check:docs": "node tools/check-docs.mjs"
+    }
+}
