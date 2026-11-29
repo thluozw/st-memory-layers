@@ -403,10 +403,12 @@ export function buildDreamPrompt({
         '  drop <id>',
         '  merge <id1>+<id2>             把第二条并进第一条',
         '  confirm <id> [<id2> …]        核对过、不用改的笔记（不写这一行它就一直是未校对状态）',
+        '  过时 <id>: <原因>              被后面剧情取代了的旧结论（例：过时 n12: 已被 n15 取代）',
         '样例：',
         '  fix n12-0 | place | 清风苑二楼',
         '  drop n12-2',
         '  confirm n12-1 n12-3',
+        '  过时 n12-4: 那封信已经拆开了',
         '',
         '【输出第二块：DASHBOARD】',
         `把「当前状态」整份重写（不是追加），合计不超过 ${limit} 字，只写现在这一刻：`,
@@ -434,13 +436,13 @@ export function buildDreamPrompt({
  * 标记容错：# CORRECTIONS / ## CORRECTIONS / 【CORRECTIONS】 / CORRECTIONS: 都认。
  * corrections 行认不出就跳过（记进 skipped 由上层决定要不要提醒），绝不猜测。
  * @param {unknown} raw
- * @returns {{corrections:Array<object>, dashboard:string}}
+ * @returns {{corrections:Array<object>, dashboard:string, stale:string[]}}
  */
 export function parseDreamOutput(raw) {
     const source = String(raw ?? '')
         .replace(/```[a-z]*\n?/gi, '')
         .replace(/```/g, '');
-    if (!source.trim()) return { corrections: [], dashboard: '' };
+    if (!source.trim()) return { corrections: [], dashboard: '', stale: [] };
 
     const marker = /^[ \t]*(?:#{1,3}\s*|[【\[]\s*)?(CORRECTIONS|DASHBOARD)(?:\s*[】\]]|\s*[:：])?[ \t]*$/gim;
     /** @type {{name:string, start:number}[]} */
@@ -466,10 +468,17 @@ export function parseDreamOutput(raw) {
 
     /** @type {Array<object>} */
     const corrections = [];
+    /** @type {string[]} */
+    const stale = [];
     for (const line of correctionsBody.split(/\r?\n/)) {
         const text = line.trim().replace(/^[-*·•]\s*/, '');
         if (!text) continue;
-        if (/^fix\b/i.test(text)) {
+        if (/^(?:过时|stale)/i.test(text)) {
+            // 过时不是字段修改，单独收：宿主拿去走"过时下沉"判据
+            const body = text.replace(/^(?:过时|stale)\s*/i, '');
+            const id = body.split(/[:：|]/)[0].trim().split(/\s+/)[0];
+            if (id) stale.push(id);
+        } else if (/^fix\b/i.test(text)) {
             const body = text.replace(/^fix\b\s*/i, '');
             const parts = body.split('|').map((item) => item.trim());
             if (parts.length < 3 || !parts[0]) continue;
@@ -492,7 +501,7 @@ export function parseDreamOutput(raw) {
         }
     }
 
-    return { corrections, dashboard };
+    return { corrections, dashboard, stale };
 }
 
 /**

@@ -229,7 +229,11 @@ export function writeNotes(notes) {
 
 /**
  * 写回四层记忆（只写传入的键），随后触发一次防抖保存。
- * @param {{meta?:object, stages?:any[], notes?:any[], profile?:object, archive?:any[]}} patch
+ *
+ * 注意 **没有 stages**：旧格式写入通道已关闭（唯一允许碰 mem_stages 的是
+ * /mem rebuild 的删除动作，由宿主直接 delete 键）。读通道 readMemory().stages
+ * 保留，用来判断"这份聊天是否需要重建"。
+ * @param {{meta?:object, notes?:any[], profile?:object, archive?:any[]}} patch
  * @returns {boolean}
  */
 export function writeMemory(patch) {
@@ -239,7 +243,6 @@ export function writeMemory(patch) {
     if (!vars) return false;
 
     if (patch.meta !== undefined) vars[VAR_KEYS.meta] = patch.meta;
-    if (patch.stages !== undefined) vars[VAR_KEYS.stages] = patch.stages;
     if (patch.notes !== undefined) {
         vars[VAR_KEYS.notes] = (Array.isArray(patch.notes) ? patch.notes : []).map(normNote).filter(Boolean);
     }

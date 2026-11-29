@@ -3,7 +3,7 @@
  * 这个文件不 import 宿主模块，全部函数可在 Node 里直接跑。
  */
 
-import { INJECT_CAPS, MAX_NOTES_TOTAL, NOTE_FIELD_LIMITS, SCHEMA_MIN_READABLE, SCHEMA_VERSION } from './constants.js';
+import { DEFAULT_SETTINGS, INJECT_CAPS, MAX_NOTES_TOTAL, NOTE_ANCHOR_IMP, NOTE_FIELD_LIMITS, NOTE_SOFT_CAP, SCHEMA_MIN_READABLE, SCHEMA_VERSION } from './constants.js';
 import { buildGrams, clampInt, clipText, floorLabel } from './util.js';
 
 /**
@@ -57,6 +57,155 @@ export function isSupportedSchema(version) {
 }
 
 /**
+ * 这份数据是不是"旧格式、需要重建"。
+ *
+ * v2/v3 只有 mem_stages 散文，而 v5 已废弃该结构：读进来也只能当摘要用，
+ * 等于把新方法的上限按死在旧数据上。所以宿主看到 true 就提示用户跑 /mem rebuild，
+ * 不要试图兼容读取（无版本号的历史数据也按旧格式算，宁可让用户重建一次）。
+ * @param {unknown} version
+ * @returns {boolean}
+ */
+export function isLegacyChat(version) {
+    const v = Number(version);
+    if (!Number.isFinite(v)) return true;
+    return v < SCHEMA_MIN_READABLE;
+}
+
+/**
+ * 挑出该下沉（折进 L4 归档）的笔记 id。
+ *
+ * 规则，按顺序判断，一条不合格就跳过：
+ *   1. `imp === anchorImp`（默认 5）**永不下沉** —— 与"永久锚点"语义一致；
+ *   2. `retired === true` 不下沉 —— 等用户自己处理，别替他决定；
+ *   3. 只有 `r < coldR` 才下沉（**等于**阈值不下沉，与 chooseFolds 的"低于才折"一致）；
+ *   4. 其余一律不下沉。
+ *
+ * 刻意**不做**"必须先被核心档案吸收"的前置：笔记要不要下沉取决于"还需不需要被检索"，
+ * 而不是"有没有被总结过"。下沉只是把细节挪到 L4 地址里，原文随时能按楼层回捞。
+ *
+ * r 由宿主用现有 salience 层算好再传（这个函数保持纯函数，不碰时间也不碰设置）。
+ * @param {Array<{id?:string, r?:number, imp?:number, seq?:number, retired?:boolean}>} rows
+ * @param {{coldR?:number, anchorImp?:number}} [options]
+ * @returns {Set<string>}
+ */
+export function chooseNoteFolds(rows, { coldR = DEFAULT_SETTINGS.coldR, anchorImp = NOTE_ANCHOR_IMP } = {}) {
+    const list = Array.isArray(rows) ? rows : [];
+    const cold = Math.max(0, Number(coldR) || 0);
+    const anchor = clampInt(anchorImp, 1, 5, NOTE_ANCHOR_IMP);
+
+    /** @type {Set<string>} */
+    const chosen = new Set();
+    for (const row of list) {
+        if (!row || typeof row !== 'object') continue;
+        const id = String(row.id || '').trim();
+        if (!id) continue;
+        if (Number(row.imp) === anchor) continue;
+        if (row.retired === true) continue;
+        const r = Number(row.r);
+        if (!Number.isFinite(r)) continue;
+        if (r < cold) chosen.add(id);
+    }
+    return chosen;
+}
+
+/**
+ * 按条数预算挑出要下沉的笔记（软上限下沉）。
+ *
+ * 与 chooseNoteFolds 的分工：那个看"还需不需要被检索"（R 掉下去），
+ * 这个看"L2 会不会太胖"（规模兜底）。两者结果可以重叠，宿主做并集去重。
+ *
+ * 规则：不超 cap 就返回空 Set；超出部分按 r 升序取最冷的；
+ * `imp === anchorImp` 与 `retired` 不参与（它们推高实际条数，允许超出 cap——
+ * 宁可超，也不动锚点和用户已退休的条目）。同 r 时按 id 升序兜底，保证结果稳定。
+ * @param {Array<{id?:string, r?:number, imp?:number, retired?:boolean}>} rows
+ * @param {{cap?:number, anchorImp?:number}} [options]
+ * @returns {Set<string>}
+ */
+export function chooseNoteFoldsByBudget(rows, { cap = NOTE_SOFT_CAP, anchorImp = NOTE_ANCHOR_IMP } = {}) {
+    const list = Array.isArray(rows) ? rows : [];
+    const limit = Math.max(1, Math.trunc(Number(cap) || NOTE_SOFT_CAP));
+    const anchor = clampInt(anchorImp, 1, 5, NOTE_ANCHOR_IMP);
+    if (list.length <= limit) return new Set();
+
+    const over = list.length - limit;
+    const eligible = [];
+    for (let index = 0; index < list.length; index += 1) {
+        const row = list[index];
+        if (!row || typeof row !== 'object') continue;
+        const id = String(row.id || '').trim();
+        if (!id) continue;
+        if (Number(row.imp) === anchor) continue;
+        if (row.retired === true) continue;
+        const r = Number(row.r);
+        eligible.push({ id, r: Number.isFinite(r) ? r : 0, index });
+    }
+
+    eligible.sort((a, b) => a.r - b.r
+        || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+        || a.index - b.index);
+
+    /** @type {Set<string>} */
+    const chosen = new Set();
+    for (const row of eligible.slice(0, over)) chosen.add(row.id);
+    return chosen;
+}
+
+/**
+ * 把 dreaming 报"过时"的 id 对应到真实笔记上，对不上的单独列出。
+ *
+ * 为什么要分两步：parseDreamOutput 只认字面 id，无法知道它还在不在；
+ * 这里做匹配，把"已不存在的 id"显式交回宿主（进 skipped 日志），不静默吞掉。
+ * @param {Array<object>} notes
+ * @param {string[]} staleIds
+ * @returns {{rows:Array<object>, unknown:string[]}}
+ */
+export function matchStaleIds(notes, staleIds) {
+    const list = Array.isArray(notes) ? notes.filter((note) => note && typeof note === 'object') : [];
+    const ids = (Array.isArray(staleIds) ? staleIds : []).map((item) => String(item || '').trim()).filter(Boolean);
+    const byId = new Map(list.map((note) => [String(note.id || ''), note]));
+
+    /** @type {Array<object>} */
+    const rows = [];
+    /** @type {string[]} */
+    const unknown = [];
+    const seen = new Set();
+    for (const id of ids) {
+        if (seen.has(id)) continue;
+        seen.add(id);
+        const note = byId.get(id);
+        if (note) rows.push(note);
+        else unknown.push(id);
+    }
+    return { rows, unknown };
+}
+
+/**
+ * 挑出"LLM 判过时"且可以真的下沉的笔记 id。
+ *
+ * 锚点（imp === anchorImp）不下沉——这条例外写在这里而不是宿主，
+ * 是为了让三个下沉判据（R 冷 / 超预算 / 过时）共用同一套例外，别各写一遍。
+ * retired 同样跳过：那本来就是"等用户处理"的状态。
+ * @param {Array<{id?:string, imp?:number, retired?:boolean}>} rows
+ * @param {{anchorImp?:number}} [options]
+ * @returns {Set<string>}
+ */
+export function chooseStaleFolds(rows, { anchorImp = NOTE_ANCHOR_IMP } = {}) {
+    const list = Array.isArray(rows) ? rows : [];
+    const anchor = clampInt(anchorImp, 1, 5, NOTE_ANCHOR_IMP);
+    /** @type {Set<string>} */
+    const chosen = new Set();
+    for (const row of list) {
+        if (!row || typeof row !== 'object') continue;
+        const id = String(row.id || '').trim();
+        if (!id) continue;
+        if (Number(row.imp) === anchor) continue;
+        if (row.retired === true) continue;
+        chosen.add(id);
+    }
+    return chosen;
+}
+
+/**
  * 超出全局上限时挑出要淘汰（折进 L4）的笔记 id。
  *
  * 淘汰顺序（严格按此）：可检索度 R 最低的先走；
@@ -107,7 +256,7 @@ export function noteToArchiveEntry(note) {
     const item = note && typeof note === 'object' ? /** @type {Record<string, any>} */ (note) : {};
     const what = String(item.what || '').trim();
     const extra = [String(item.out || '').trim(), String(item.clue || '').trim()].filter(Boolean).join('；');
-    const gist = clipText(extra ? `${what}（${extra}）` : what, 60);
+    const gist = clipText(extra ? `${what}（${extra}）` : what, 59);
     return {
         seq: Math.max(0, Math.trunc(Number(item.seq) || 0)),
         from: Math.max(0, Math.trunc(Number(item.from) || 0)),
@@ -413,29 +562,6 @@ export function needsProfileMerge(meta, { profileEvery }) {
 }
 
 /**
- * 把一段阶段记录折成归档条目：保留楼层区间（回捞原文的地址）、索引、特征串、
- * 重要度，以及衰减状态（s/last/n）——折下去不等于清空记忆。
- * @param {{seq:number, from:number, to:number, at:number, text:string, s?:number, last?:number, n?:number, imp?:number}} stage
- * @returns {{seq:number, from:number, to:number, at:number, gist:string, grams:string[], imp:number, s:number, last:number, n:number}}
- */
-export function makeArchiveEntry(stage) {
-    const text = String(stage?.text || '').trim();
-    const at = Math.max(0, Math.trunc(Number(stage?.at) || 0));
-    return {
-        seq: Math.max(0, Math.trunc(Number(stage?.seq) || 0)),
-        from: Math.max(0, Math.trunc(Number(stage?.from) || 0)),
-        to: Math.max(0, Math.trunc(Number(stage?.to) || 0)),
-        at,
-        gist: text.length > 60 ? `${text.slice(0, 60)}…` : text,
-        grams: buildGrams(text, 200),
-        imp: Math.min(5, Math.max(1, Math.trunc(Number(stage?.imp) || 3))),
-        s: Math.max(0, Number(stage?.s) || 0),
-        last: Math.max(0, Math.trunc(Number(stage?.last) || 0)),
-        n: Math.max(0, Math.trunc(Number(stage?.n) || 0)),
-    };
-}
-
-/**
  * 相关性打分：中文二字窗口命中算 1 分，较长的英文/数字词命中算 3 分。
  * @param {{grams?:string[]}} item
  * @param {{queryGrams:Set<string>, queryLower:string}} query
@@ -488,36 +614,6 @@ export function matchRows(rows, query, { limit = 2, minScore = 2 } = {}) {
 
     scored.sort((a, b) => b.score - a.score || (Number(b.row.r) || 0) - (Number(a.row.r) || 0));
     return scored.slice(0, cap);
-}
-
-/**
- * 决定哪些已吸收的阶段要折进归档（下沉）。
- * 规则：先折「可检索度低于冷阈值」的；若仍超出数量上限，再按最冷的顺序补折。
- * @param {{candidates:Array<{id:string, r:number}>, totalStages:number, keepStages:number, coldR:number}} input
- * @returns {Set<string>}
- */
-export function chooseFolds({ candidates, totalStages, keepStages, coldR }) {
-    const list = Array.isArray(candidates) ? candidates : [];
-    const keep = clampInt(keepStages, 1, 20, 4);
-    const total = Math.max(0, Math.trunc(Number(totalStages) || 0));
-    const cold = Math.max(0, Number(coldR) || 0);
-
-    const sorted = [...list].sort((a, b) => (Number(a.r) || 0) - (Number(b.r) || 0));
-    const chosen = new Set();
-
-    for (const row of sorted) {
-        if ((Number(row.r) || 0) < cold) chosen.add(row.id);
-    }
-
-    let remaining = total - chosen.size;
-    for (const row of sorted) {
-        if (remaining <= keep) break;
-        if (chosen.has(row.id)) continue;
-        chosen.add(row.id);
-        remaining -= 1;
-    }
-
-    return chosen;
 }
 
 /**
@@ -838,20 +934,20 @@ export function memoryLine(item, text) {
 }
 
 /**
- * 拼记忆注入块：当前状态（仪表盘）→ 历史事件（索引行 + legacy 散文）→ 被提起（召回）。
+ * 拼记忆注入块：当前状态（仪表盘）→ 历史事件（索引行）→ 被提起（召回）。
  *
  * 三块各有硬预算，靠 composeInjection 兜总账；最后一块预留 recall 的额度，
  * 因为「被提起」由用户当前这句话触发，最该出现在提示词里。
  *
- * legacy 兼容：v3 老聊天只有 mem_stages[].text 散文，仍整段注入，
- * 但**排在所有索引行之后**——新数据是索引，旧数据是摘要，不能混在一起抢位置。
- * @param {{dashboard?:string|string[], notes?:Array<object>, legacyStages?:Array<{from:number,to:number,text:string}>, recalled?:string[], maxChars?:number, caps?:{index:number,dashboard:number,recall:number,buffer:number}, preamble?:string}} [input]
+ * 旧格式（mem_stages 散文）已废弃：**本函数不接受也不渲染任何散文摘要**。
+ * 历史事件块只放笔记索引行——索引行带楼层区间，回原文靠 L4 地址，
+ * 不需要把旧摘要掺进提示词。
+ * @param {{dashboard?:string|string[], notes?:Array<object>, recalled?:string[], maxChars?:number, caps?:{index:number,dashboard:number,recall:number,buffer:number}, preamble?:string}} [input]
  * @returns {string}
  */
 export function composeMemoryInjection({
     dashboard = [],
     notes = [],
-    legacyStages = [],
     recalled = [],
     maxChars = 1400,
     caps = INJECT_CAPS,
@@ -878,23 +974,7 @@ export function composeMemoryInjection({
     const dashSource = Array.isArray(dashboard) ? dashboard : String(dashboard || '').split(/\r?\n/);
     const dashLines = takeLines(dashSource, capDash);
 
-    // 历史：先索引行，再 legacy 散文；legacy 整段照用，只在真的没地方时按剩余空间裁剪
-    const indexLines = notesToIndexLines(notes, { maxLines: 12, maxChars: 60 });
-    const legacyLines = (Array.isArray(legacyStages) ? legacyStages : [])
-        .filter((stage) => stage && String(stage.text || '').trim())
-        .map((stage) => memoryLine(stage, stage.text));
-
-    const history = takeLines([...indexLines, ...legacyLines], capIndex);
-    // legacy 是整段摘要，整段丢掉等于那段记忆白记了：只剩它没装下、且还有空间时截断收下。
-    // 索引行没装完时不补 legacy（顺序必须是"索引在前"）。
-    const consumed = history.length;
-    if (consumed >= indexLines.length && consumed < indexLines.length + legacyLines.length) {
-        const usedChars = history.reduce((sum, line) => sum + line.length + 1, 0);
-        const room = capIndex - usedChars;
-        const nextLegacy = legacyLines[consumed - indexLines.length];
-        if (nextLegacy && room > 24) history.push(clipText(nextLegacy, room));
-    }
-
+    const history = takeLines(notesToIndexLines(notes, { maxLines: 12, maxChars: 60 }), capIndex);
     const recallLines = takeLines(recalled, capRecall);
 
     return composeInjection({

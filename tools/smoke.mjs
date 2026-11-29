@@ -9,7 +9,7 @@
 
 import { readFileSync } from 'node:fs';
 
-import { DEFAULT_SETTINGS, FLOAT_LIMITS, HOT_R, INJECT_CAPS, LIMITS, MAX_NOTES_PER_CHUNK, MAX_NOTES_TOTAL, NOTE_CONF, NOTE_FIELD_LIMITS, NOTE_KINDS, PROFILE_SECTIONS, SCHEMA_MIN_READABLE, SCHEMA_VERSION, VAR_KEYS, clampParamValue } from '../core/constants.js';
+import { DEFAULT_SETTINGS, FLOAT_LIMITS, HOT_R, INJECT_CAPS, LIMITS, MAX_NOTES_PER_CHUNK, MAX_NOTES_TOTAL, NOTE_ANCHOR_IMP, NOTE_CONF, NOTE_FIELD_LIMITS, NOTE_KINDS, NOTE_SOFT_CAP, PROFILE_SECTIONS, SCHEMA_MIN_READABLE, SCHEMA_VERSION, VAR_KEYS, clampParamValue } from '../core/constants.js';
 import {
     SUMMARY_API_DEFAULTS,
     buildAuthHeaders,
@@ -25,15 +25,18 @@ import {
 import {
     applyCorrections,
     backlogCount,
-    chooseFolds,
     chooseNoteEvictions,
+    chooseNoteFolds,
+    chooseNoteFoldsByBudget,
+    chooseStaleFolds,
+    isLegacyChat,
+    matchStaleIds,
     chunkProgress,
     clampNoteFields,
     composeInjection,
     composeMemoryInjection,
     isSupportedSchema,
     itemMatchesQuery,
-    makeArchiveEntry,
     makeQuery,
     matchRows,
     memoryLine,
@@ -69,7 +72,7 @@ import {
     tierOf,
 } from '../core/salience.js';
 import { abortError, buildGrams, clampFloat, clampInt, clipText, flattenText, floorLabel, isAbortError } from '../core/util.js';
-import { bindChat, readNotes, writeNotes } from '../core/store.js';
+import { bindChat, readMemory, readNotes, writeMemory, writeNotes } from '../core/store.js';
 
 let checks = 0;
 const failures = [];
@@ -161,7 +164,7 @@ const parsedShifted = parseStageSummary('\n\n【重要度】4\n关系出现裂�
 eq('标记不在第一行也能认', parsedShifted.importance, 4);
 eq('标记行被摘掉后正文完整', parsedShifted.text, '关系出现裂痕。');
 
-const archivedHigh = makeArchiveEntry({ seq: 9, from: 160, to: 179, at: 2000, text: '他杀了人。', imp: 5, s: 0, last: 170, n: 0 });
+const archivedHigh = noteToArchiveEntry({ seq: 9, from: 160, to: 179, at: 2000, what: '他杀了人。', imp: 5, s: 0, last: 170, n: 0 });
 eq('折归档保留重要度', archivedHigh.imp, 5);
 
 
@@ -221,30 +224,8 @@ eq('游标超过可总结上限时停止', selectNextChunk({ totalFloors: 30, cu
 eq('未达门槛不合并', needsProfileMerge({ stageSeq: 2, profileAt: 0 }, { profileEvery: 4 }), false);
 eq('达到门槛合并', needsProfileMerge({ stageSeq: 4, profileAt: 0 }, { profileEvery: 4 }), true);
 
-/* ---------------- 下沉折叠 ---------------- */
-
-const foldCandidates = [{ id: 's:1', r: 0.1 }, { id: 's:2', r: 0.6 }];
-eq(
-    '冷掉的先折，超量再按最冷补折',
-    chooseFolds({ candidates: foldCandidates, totalStages: 6, keepStages: 4, coldR: 0.25 }).size,
-    2,
-);
-eq(
-    '数量没超时仍然折掉冷条目',
-    chooseFolds({ candidates: [{ id: 's:1', r: 0.1 }], totalStages: 4, keepStages: 4, coldR: 0.25 }).size,
-    1,
-);
-eq(
-    '都不冷且数量没超时不折',
-    chooseFolds({ candidates: [{ id: 's:1', r: 0.9 }], totalStages: 4, keepStages: 4, coldR: 0.25 }).size,
-    0,
-);
-
-const archived = makeArchiveEntry({ seq: 3, from: 40, to: 59, at: 1000, text: '他们在雨夜的酒馆里打了一架，凯尔受了伤。', s: 55, last: 40, n: 2 });
-eq('折归档保留楼层区间', `${archived.from}-${archived.to}`, '40-59');
-eq('折归档保留稳定度', archived.s, 55);
-eq('折归档保留提起次数', archived.n, 2);
-ok('折归档保留索引与特征串', archived.gist.length > 0 && archived.grams.length > 0);
+/* 旧格式（mem_stages 散文）已废弃：chooseFolds / makeArchiveEntry 已随之下线，
+   对应的断言一并删除；笔记归档的覆盖在「下沉后还能不能被打捞」一节。 */
 
 /* ---------------- 检索（打捞） ---------------- */
 
@@ -607,12 +588,19 @@ eq('总数为 0 时不出 NaN', retryProgress({ remaining: 1, total: 0 }).percen
 
 /* ---------------- 笔记模型 v2（P0：数据模型与解析器） ---------------- */
 
-eq('schema 升到 v4', SCHEMA_VERSION, 4);
-ok('读侧同时接受 v3 与 v4', isSupportedSchema(3) && isSupportedSchema(4));
-ok('低于 v3 的不认', isSupportedSchema(2) === false);
-ok('高于 v4 的不认', isSupportedSchema(5) === false);
-ok('非法版本不认', isSupportedSchema('abc') === false);
+eq('schema 升到 v5（笔记制定稿）', SCHEMA_VERSION, 5);
+eq('可读下限是 v4', SCHEMA_MIN_READABLE, 4);
+ok('v4 老数据仍能读', isSupportedSchema(4));
+ok('v5 当前版本能读', isSupportedSchema(5));
+ok('v3 不再兼容读取', isSupportedSchema(3) === false);
+ok('v5 以外的未来版本不认', isSupportedSchema(6) === false);
+ok('v2/v3 判为旧格式需重建', isLegacyChat(2) && isLegacyChat(3));
+ok('v4 不算旧格式', isLegacyChat(4) === false);
+ok('v5 不算旧格式', isLegacyChat(5) === false);
+ok('没有版本号的历史数据按旧格式算', isLegacyChat(undefined) && isLegacyChat('abc'));
 eq('全局笔记上限 150', MAX_NOTES_TOTAL, 150);
+eq('存储软上限 40', NOTE_SOFT_CAP, 40);
+ok('软上限不大于硬上限', NOTE_SOFT_CAP < MAX_NOTES_TOTAL);
 eq('聊天变量键名固定', VAR_KEYS.notes, 'mem_notes');
 eq('旧散文键保留', VAR_KEYS.stages, 'mem_stages');
 eq('keepStages 默认 8', DEFAULT_SETTINGS.keepStages, 8);
@@ -860,7 +848,6 @@ const injNotes = [
 const injFull = composeMemoryInjection({
     dashboard: ['当前目标：查清那封信', '下一步：去银行'],
     notes: injNotes,
-    legacyStages: [{ from: 0, to: 19, text: '旧的一段散文摘要。' }],
     recalled: ['· 第1-20楼 归档里捞出来的旧事'],
     maxChars: 1400,
 });
@@ -869,19 +856,24 @@ ok('注入有历史事件块', injFull.includes('【记忆·历史事件】'));
 ok('注入有被提起块', injFull.includes('【记忆·被提起】'));
 ok('仪表盘内容进注入', injFull.includes('当前目标：查清那封信'));
 ok('索引行进注入', injFull.includes('王威承诺陪秋穗办卡'));
-ok('legacy 散文也进注入', injFull.includes('旧的一段散文摘要'));
-ok('legacy 排在索引之后', injFull.indexOf('王威承诺陪秋穗办卡') < injFull.indexOf('旧的一段散文摘要'));
 ok('召回内容进注入', injFull.includes('归档里捞出来的旧事'));
 ok('总长不超预算', injFull.length <= 1401, String(injFull.length));
 ok('块顺序：状态→历史→被提起', injFull.indexOf('当前状态') < injFull.indexOf('历史事件') && injFull.indexOf('历史事件') < injFull.indexOf('被提起'));
 
-const injNoLegacy = composeMemoryInjection({ notes: injNotes, maxChars: 1400 });
-ok('没有旧数据时不出现 legacy 行', !injNoLegacy.includes('楼'), injNoLegacy);
+/* 旧格式已废弃：即便调用方仍传 legacyStages，也绝不能出现在输出里（防回归） */
+const injWithLegacy = composeMemoryInjection({
+    dashboard: ['当前目标'],
+    notes: injNotes,
+    legacyStages: [{ from: 0, to: 19, text: '旧的一段散文摘要。' }],
+    maxChars: 1400,
+});
+ok('传了 legacyStages 也不会被渲染', !injWithLegacy.includes('旧的一段散文摘要'), injWithLegacy);
+ok('传了 legacyStages 也不影响索引行', injWithLegacy.includes('王威承诺陪秋穗办卡'));
 const injOnlyLegacy = composeMemoryInjection({
     legacyStages: [{ from: 0, to: 19, text: '只有旧散文。' }],
     maxChars: 1400,
 });
-ok('只有旧数据时仍能注入', injOnlyLegacy.includes('只有旧散文'));
+eq('只传旧散文时产出空注入', injOnlyLegacy, '');
 eq('全空时不产出注入', composeMemoryInjection({ maxChars: 1400 }), '');
 
 const fatDash = Array.from({ length: 40 }, (_, i) => `仪表盘第${i}行内容`);
@@ -926,6 +918,7 @@ ok('dreaming 输入用带字段名的格式', dreamPrompt.includes('id=n1-0 | ki
 ok('dreaming 输入保留空字段位', dreamPrompt.includes('out= |'), dreamPrompt.slice(0, 200));
 ok('不再教模型“新增”条目', !dreamPrompt.includes('或新增'));
 ok('明确写了不新增条目', dreamPrompt.includes('不新增条目'));
+ok('dreaming 提示词教了“过时”写法', dreamPrompt.includes('过时 <id>') && dreamPrompt.includes('已被 n15 取代'));
 ok('dreaming 提示词带原文片段', dreamPrompt.includes('第1-20楼'));
 ok('dreaming 提示词要求两块标记', dreamPrompt.includes('## CORRECTIONS') && dreamPrompt.includes('## DASHBOARD'));
 ok('dreaming 提示词解释校对理由', dreamPrompt.includes('校对'));
@@ -1077,6 +1070,21 @@ eq('写笔记会触发一次防抖保存', savedTimes, 1);
 /* 变量可能被手改/别家扩展写坏：读侧也要夹紧 */
 fakeCtx.chatMetadata.variables.mem_notes = [{ id: 'x', what: 'W'.repeat(500), quote: 'Q'.repeat(200) }];
 ok('读侧把超长字段夹紧', readNotes()[0].what.length <= NOTE_FIELD_LIMITS.what && readNotes()[0].quote.length <= NOTE_FIELD_LIMITS.quote);
+/* v4 老数据：有 notes、没有 stages，必须能正常读（这是"不做兼容读取"的边界） */
+fakeCtx.chatMetadata.variables = {
+    mem_meta: { v: 4, cursor: 20, stageSeq: 1, profileAt: 0 },
+    mem_notes: [{ id: 'n1-0', seq: 1, from: 0, to: 19, what: 'v4 时期写下的笔记', imp: 3, conf: 'unconfirmed' }],
+};
+eq('v4 数据没有 mem_stages 也能读', readNotes().length, 1);
+eq('v4 笔记内容完整', readNotes()[0].what, 'v4 时期写下的笔记');
+eq('readMemory 也返回 notes', readMemory().notes.length, 1);
+eq('v4 数据不被判成旧格式', isLegacyChat(4), false);
+eq('v4 数据里有笔记，按可读处理', isSupportedSchema(4), true);
+/* 旧格式写入通道已关闭：传 stages 也不会落盘（唯一例外是 /mem rebuild 的删除动作） */
+fakeCtx.chatMetadata.variables = {};
+ok('写入时不接受 stages', writeMemory({ notes: [], stages: [{ from: 0, to: 19, text: '旧散文' }] }) === true);
+eq('mem_stages 没有被写进变量', fakeCtx.chatMetadata.variables.mem_stages, undefined);
+eq('笔记键仍然照写', Array.isArray(fakeCtx.chatMetadata.variables.mem_notes), true);
 /* 切换聊天：读到的是新聊天的数据 */
 fakeCtx.chatMetadata.variables = {};
 fakeCtx.getCurrentChatId = () => 'chat-b';
@@ -1092,6 +1100,94 @@ eq('没有聊天时读返回空', readNotes().length, 0);
 eq('没有聊天时拒绝写', writeNotes([{ what: 'x' }]), false);
 fakeCtx.chat = prevChatList;
 delete globalThis.SillyTavern;
+
+/* 笔记下沉：只看"还需不需要被检索"，不看"有没有被总结过" */
+const foldRows = [
+    { id: 'hot', r: 0.9, imp: 3 },
+    { id: 'cold', r: 0.1, imp: 3 },
+    { id: 'anchor', r: 0.01, imp: 5 },
+    { id: 'retired', r: 0.05, imp: 3, retired: true },
+    { id: 'edge', r: 0.25, imp: 3 },
+    { id: 'na', r: Number.NaN, imp: 3 },
+    { r: 0.01, imp: 3 },
+];
+const folded = chooseNoteFolds(foldRows, { coldR: 0.25, anchorImp: 5 });
+ok('返回的是 Set', folded instanceof Set);
+eq('只折 R 低于阈值的那条', [...folded].join(','), 'cold');
+ok('R 高于阈值不下沉', !folded.has('hot'));
+ok('imp=5 即使 R 极低也不下沉', !folded.has('anchor'));
+ok('retired 不下沉', !folded.has('retired'));
+ok('R 正好等于阈值不下沉', !folded.has('edge'));
+ok('缺 id 的脏行被跳过', folded.size === 1);
+eq('空数组返回空 Set', chooseNoteFolds([], { coldR: 0.25 }).size, 0);
+eq('全部 R 高时什么都不折', chooseNoteFolds([{ id: 'a', r: 0.9, imp: 3 }, { id: 'b', r: 0.8, imp: 3 }], { coldR: 0.25 }).size, 0);
+eq('anchorImp 可配置（4 时 imp4 也不下沉）', chooseNoteFolds([{ id: 'x', r: 0, imp: 4 }], { coldR: 0.25, anchorImp: 4 }).size, 0);
+eq('阈值用默认 coldR 时生效', chooseNoteFolds([{ id: 'y', r: 0.01, imp: 3 }]).size, 1);
+eq('默认锚点是 5', NOTE_ANCHOR_IMP, 5);
+eq('judgement 不依赖 conf（没校对过也可能该下沉）', chooseNoteFolds([{ id: 'z', r: 0, imp: 3, conf: 'unconfirmed' }], { coldR: 0.25 }).size, 1);
+
+/* 软上限下沉：不只靠 R 掉下去，规模也要兜住 */
+const capRows = [
+    { id: 'a', r: 0.9, imp: 3 },
+    { id: 'b', r: 0.2, imp: 3 },
+    { id: 'c', r: 0.5, imp: 3 },
+    { id: 'd', r: 0.1, imp: 3 },
+    { id: 'e', r: 0.3, imp: 3 },
+];
+eq('不超 cap 时返回空 Set', chooseNoteFoldsByBudget(capRows, { cap: 5 }).size, 0);
+eq('超 cap 正好等于 cap 时也返回空', chooseNoteFoldsByBudget(capRows, { cap: 6 }).size, 0);
+const capFolded = chooseNoteFoldsByBudget(capRows, { cap: 2 });
+eq('超 3 条就折最冷 3 条', [...capFolded].sort().join(','), 'b,d,e');
+ok('折的是 r 最低的那几条', capFolded.has('d') && capFolded.has('b') && capFolded.has('e'));
+ok('热的那条不折', !capFolded.has('a'));
+const anchorColdest = [{ id: 'anchor', r: 0, imp: 5 }, { id: 'x', r: 0.1, imp: 3 }, { id: 'y', r: 0.2, imp: 3 }];
+const anchorSkipped = chooseNoteFoldsByBudget(anchorColdest, { cap: 2 });
+ok('最冷的是锚点就跳过它选次冷', !anchorSkipped.has('anchor') && anchorSkipped.has('x'), JSON.stringify([...anchorSkipped]));
+const allAnchorRows = [{ id: 'a1', r: 0, imp: 5 }, { id: 'a2', r: 0, imp: 5 }, { id: 'a3', r: 0, imp: 5 }];
+eq('全是锚点时宁可不折（允许超 cap）', chooseNoteFoldsByBudget(allAnchorRows, { cap: 2 }).size, 0);
+const retiredSkip = [{ id: 'r1', r: 0, imp: 3, retired: true }, { id: 'r2', r: 0.1, imp: 3 }, { id: 'r3', r: 0.2, imp: 3 }];
+ok('retired 不参与预算淘汰', !chooseNoteFoldsByBudget(retiredSkip, { cap: 2 }).has('r1'));
+const tieRows = [{ id: 'c', r: 0.1, imp: 3 }, { id: 'a', r: 0.1, imp: 3 }, { id: 'b', r: 0.1, imp: 3 }];
+eq('同 r 时按 id 兜底（超 1 条就折 id 最小的）', [...chooseNoteFoldsByBudget(tieRows, { cap: 2 })].join(','), 'a');
+const tieShuffled = [tieRows[2], tieRows[0], tieRows[1]];
+eq('输入顺序不影响结果', [...chooseNoteFoldsByBudget(tieShuffled, { cap: 2 })].join(','), 'a');
+ok('默认 cap 取 NOTE_SOFT_CAP', chooseNoteFoldsByBudget(Array.from({ length: 41 }, (_, i) => ({ id: `n${i}`, r: i / 100, imp: 3 }))).size === 1);
+const overlapFold = new Set([...chooseNoteFolds(capRows, { coldR: 0.25 }), ...chooseNoteFoldsByBudget(capRows, { cap: 2 })]);
+ok('两种下沉判据可重叠，宿主并集去重', overlapFold.size >= 3);
+
+/* 过时下沉：LLM 判的，锚点仍是例外 */
+const staleRows = [{ id: 's1', imp: 3 }, { id: 's2', imp: 5 }, { id: 's3', imp: 3, retired: true }];
+const staleSet = chooseStaleFolds(staleRows);
+ok('过时的笔记可下沉', staleSet.has('s1'));
+ok('锚点不因过时沉下去', !staleSet.has('s2'));
+ok('retired 也不动', !staleSet.has('s3'));
+eq('空输入返回空 Set', chooseStaleFolds([]).size, 0);
+const staleMatched = matchStaleIds([{ id: 's1', what: '旧结论' }, { id: 's2', what: '另一条' }], ['s1', '不存在', 's1']);
+eq('对上的过时 id 交回笔记对象', staleMatched.rows.length, 1);
+eq('对不上的单列成 unknown', staleMatched.unknown.join(','), '不存在');
+eq('重复 id 不重复上报', staleMatched.unknown.length, 1);
+
+/* 下沉后还能不能被打捞：gist 取 what，grams 取 what+out+clue 的联合 */
+const foldTarget = { id: 'f1', seq: 2, from: 240, to: 259, at: 250, what: '王威承诺陪秋穗办卡', out: '答应次日', clue: '未拆的信', imp: 3, s: 40, last: 250, n: 1 };
+const foldEntry = noteToArchiveEntry(foldTarget);
+ok('归档 gist 以 what 为主', foldEntry.gist.startsWith('王威承诺陪秋穗办卡'), foldEntry.gist);
+ok('归档 gist 覆盖 what / out / clue', foldEntry.gist.includes('王威承诺陪秋穗办卡') && foldEntry.gist.includes('答应次日') && foldEntry.gist.includes('未拆的信'), foldEntry.gist);
+ok('归档 gist 不超过 60 字', foldEntry.gist.length <= 60, String(foldEntry.gist.length));
+const longGistNote = noteToArchiveEntry({ what: '很'.repeat(200), out: '结果', clue: '', from: 1, to: 2 });
+ok('超长笔记的 gist 也 ≤60', longGistNote.gist.length <= 60, String(longGistNote.gist.length));
+ok('归档 grams 覆盖 what 的词', foldEntry.grams.includes('王威'));
+ok('归档 grams 也覆盖 out/clue 的词', buildGrams(foldEntry.gist, 200).length <= foldEntry.grams.length);
+const foldQuery = makeQuery('未拆的信');
+ok('下沉后仍能被检索命中', matchRows([{ id: 'f1', item: foldEntry, r: 0.2, tier: 'cold' }], foldQuery, { limit: 2, minScore: 2 }).length > 0);
+
+/* 过时行：单独收进 stale，不混进 corrections */
+const staleParsed = parseDreamOutput(['## CORRECTIONS', '过时 n12: 已被 n15 取代', '过时 n13', 'fix n12 | place | 别处', '## DASHBOARD', '状态'].join('\n'));
+eq('过时行被收进 stale', staleParsed.stale.join(','), 'n12,n13');
+eq('过时行不混进 corrections', staleParsed.corrections.length, 1);
+eq('同块里的 fix 照常解析', staleParsed.corrections[0].op, 'fix');
+eq('没有过时行时 stale 为空数组', parseDreamOutput('## DASHBOARD\n状态').stale.length, 0);
+eq('空输入时 stale 也是空数组', parseDreamOutput('').stale.length, 0);
+eq('applyCorrections 不处理 stale（它只吃 corrections）', applyCorrections(dreamNotes, staleParsed.corrections).notes.length, 2);
 
 /* ---------------- 汇总 ---------------- */
 

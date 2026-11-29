@@ -11,15 +11,17 @@ export const PROMPT_KEY = EXT_ID;
 /**
  * 数据版本；结构变更时用它做迁移判断。
  * v2 起条目带衰减参数（s/last/n）；v3 是只有 mem_stages 散文的旧结构；
- * v4 起具备 mem_notes 笔记数组（依据 Anthropic《The components of agent memory》：
- * L2 是 memory notes，不是 compression）。
- *
- * 读侧必须同时接受 3 与 4：老聊天里只有散文，新聊天里才可能有笔记。
+ * v4 起具备 mem_notes 笔记数组；**v5 = 笔记制定稿，mem_stages 废弃不再兼容**。
  */
-export const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 5;
 
-/** 仍然能读的最低版本（低于它的数据按最老结构兜底读取，不报错）。 */
-export const SCHEMA_MIN_READABLE = 3;
+/**
+ * 仍然能读的最低版本。
+ * v4 有笔记、可继续读；**v2/v3 一律视为"需要重建"**——它们的记忆只有散文摘要，
+ * 读进来也只能当摘要用，等于把新方法的上限按死在旧数据上。
+ * 宿主用 isLegacyChat(v) 判断并提示 /mem rebuild。
+ */
+export const SCHEMA_MIN_READABLE = 4;
 
 /**
  * 笔记类型。只认这五种，别的一律归一成 event —— 弱模型会写出「决定/选择/伏笔」这类中文词，
@@ -41,6 +43,21 @@ export const MAX_NOTES_PER_CHUNK = 5;
  * 所以总量必须封顶；超出时按 R 从低到高淘汰，imp===5 的永久锚点不动。
  */
 export const MAX_NOTES_TOTAL = 150;
+
+/**
+ * 笔记的永久锚点重要度：等于它的笔记**永不下沉、永不淘汰**。
+ * 与 makeArchiveEntry/chooseNoteEvictions 的既有语义保持一致（5 = 不可磨灭）。
+ */
+export const NOTE_ANCHOR_IMP = 5;
+
+/**
+ * L2 常驻维护的笔记条数上限（软上限，存储侧）。
+ *
+ * 注意它**不是**注入上限（注入条数由 keepStages 管）：这个数字保证"顶层保持小"
+ * 不只靠 R 自然衰减，而是被规模兜住——文章里 413 个文件那条反例就是这么来的。
+ * 超出时按 R 升序把最冷的折进 L4，但锚点与 retired 不参与，允许实际条数超出。
+ */
+export const NOTE_SOFT_CAP = 40;
 
 /**
  * 单条笔记各字段的字数上限。
