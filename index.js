@@ -23,12 +23,23 @@
  * 沉得越深（R 越低）救回来时加固越多，所以「提得越多、沉得越慢」。
  * 已经在浅层的条目不重复加固，否则每轮都注入会让 s 无限膨胀。
  *
- * 目标运行版本：SillyTavern 1.18.0（manifest.minimum_client_version）。
+ * 最低运行版本：SillyTavern 1.16.0（manifest.minimum_client_version，实测于 1.18.0）。
  * 宿主接入：getContext 走 globalThis.SillyTavern（见 core/host.js），
  * 其余能力从 '/script.js' 的命名导出取。
  */
 
-import { extension_prompt_roles, extension_prompt_types, isGenerating as hostIsGenerating } from '/script.js';
+import { extension_prompt_roles, extension_prompt_types } from '/script.js';
+import * as scriptJs from '/script.js';
+
+/**
+ * 宿主「正在生成吗」的查询函数，**运行时探测**而不是具名 import。
+ *
+ * `isGenerating` 不是所有目标版本都从 '/script.js' 导出（1.16.0 就没有）。
+ * 具名 import 一个不存在的导出会让整个模块抛导入错误、一行代码都不执行——
+ * 表现是扩展完全不加载且没提示（0.1.0 踩过同类坑，见开发日志 B1）。
+ * 所以这里拿整个命名空间再探测：有就用，没有就退回自己的事件标记 + 超时兜底。
+ */
+const hostIsGenerating = typeof scriptJs.isGenerating === 'function' ? scriptJs.isGenerating : null;
 import {
     clampParamValue,
     DEFAULT_SETTINGS,
@@ -2518,8 +2529,10 @@ function attachEvents() {
         scheduleRun('message');
     });
 
-    // 酒馆渲染完一条消息会重建节点，收起的 class 得重新盖上去
-    add(eventTypes.MESSAGE_RENDERED, () => {
+    // 酒馆渲染完一条消息会重建节点，收起的 class 得重新盖上去。
+    // MESSAGE_RENDERED 是较新的事件；老版本只有「用户/角色消息渲染」两个分开的，
+    // 这里取第一个存在的做降级——add() 对 undefined 也会静默跳过，不会崩，但那样隐藏就只在收发消息时才对得上。
+    add(eventTypes.MESSAGE_RENDERED ?? eventTypes.CHARACTER_MESSAGE_RENDERED, () => {
         void applyPromptHiding();
     });
 
