@@ -154,6 +154,32 @@ export function buildStagePrompt({ transcript, maxChars, extra = '', template = 
 }
 
 /**
+ * 内置原版的"模板快照"——「查看默认」按钮填进输入框、能直接通过校验的版本。
+ *
+ * 0.18.0 的真 bug：面板曾自己切掉 dream 的数据段，导致"查看默认 → 直接保存"
+ * 被校验拦下（缺 {NOTES}/{EXCERPTS}/{DASHBOARD}）。下沉到这里保证面板与 smoke 用同一份逻辑。
+ *
+ * 做法：空数据跑一遍 builtin，把三个数据段标题换成裸占位符；
+ * stage 的 {TRANSCRIPT} 直接当 transcript 传入，{EXTRA} 当 extra 传入。
+ * @returns {{stage:string, dream:string}}
+ */
+export function builtinPromptTemplates() {
+    const stage = buildStagePrompt({
+        transcript: '{TRANSCRIPT}',
+        maxChars: DEFAULT_SETTINGS.maxStageChars,
+        extra: '{EXTRA}',
+    });
+    const dream = buildDreamPrompt({
+        maxChars: DEFAULT_SETTINGS.maxProfileChars,
+        extra: '{EXTRA}',
+    })
+        .replace('【现有当前状态】\n（空）', '{DASHBOARD}')
+        .replace('【现有笔记】\n（空）', '{NOTES}')
+        .replace('【聊天原文片段】\n（无）', '{EXCERPTS}');
+    return { stage, dream };
+}
+
+/**
  * 拆出阶段总结的「重要度」和正文。模型没按格式写时按普通推进（3）兜底。
  * @param {unknown} raw
  * @param {{maxChars:number, defaultImportance?:number}} options

@@ -114,6 +114,7 @@ import {
     parseStageSummary,
     pickQueryText,
     missingPromptPlaceholders,
+    builtinPromptTemplates,
 } from './core/prompt.js';
 import { annotate, byRetrievability, elapsed, isAnchor, purgeForgotten, rankForInjection, recall, retrievability, stabilityOf } from './core/salience.js';
 import { bindChat, clearMemory, hasChat, readHiddenFloors, readMemory, readNotes, writeHiddenFloors, writeMemory, writeNotes } from './core/store.js';
@@ -1680,16 +1681,8 @@ function buildPanel() {
         el.textContent = messages.join('；');
     }
 
-    // 内置原版只读快照：空数据跑一遍 builtin 即得。
-    // 用占位符当 extra 传入，这样原版里就带着 {MAX_CHARS}/{EXTRA} 字样，抄改时看得见注入点。
-    // 原版正文只取指令部分（【现有当前状态】之前），数据段不进模板。
-    const builtinStage = buildStagePrompt({
-        transcript: '{TRANSCRIPT}',
-        maxChars: num('maxStageChars'),
-        extra: '{EXTRA}',
-    });
-    const builtinDream = buildDreamPrompt({ maxChars: num('maxProfileChars'), extra: '{EXTRA}' })
-        .split('【现有当前状态】')[0];
+    // 内置原版只读快照：core 出同一份（面板与 smoke 共用），0.18.0 的"查看默认被校验拦下"即此处曾自切数据段。
+    const { stage: builtinStage, dream: builtinDream } = builtinPromptTemplates();
 
     // 打开面板时回填当前值
     stagePromptInput.value = String(settings().stagePromptTemplate || '');

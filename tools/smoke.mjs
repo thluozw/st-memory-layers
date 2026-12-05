@@ -56,7 +56,7 @@ import {
     sliceNotesByBudget,
     sortByFloor,
 } from '../core/layers.js';
-import { buildDreamPrompt, buildProfilePrompt, buildStagePrompt, buildTranscript, cleanSummary, fitProfileSections, formatNoteForDream, formatNoteLine, isUiNotice, missingPromptPlaceholders, normalizeNoteKind, parseDreamOutput, parseNoteWho, parseNotes, parseProfileSections, parseStageSummary, pickQueryText, applyPromptTemplate } from '../core/prompt.js';
+import { buildDreamPrompt, buildProfilePrompt, buildStagePrompt, buildTranscript, builtinPromptTemplates, cleanSummary, fitProfileSections, formatNoteForDream, formatNoteLine, isUiNotice, missingPromptPlaceholders, normalizeNoteKind, parseDreamOutput, parseNoteWho, parseNotes, parseProfileSections, parseStageSummary, pickQueryText, applyPromptTemplate } from '../core/prompt.js';
 import {
     annotate,
     baseStability,
@@ -965,14 +965,27 @@ ok('dream 走自定义模板', dreamViaTemplate.startsWith('笔记：') && dream
 ok('dream 自定义模板原样保留两个标记', dreamViaTemplate.includes('## CORRECTIONS') && dreamViaTemplate.includes('## DASHBOARD'));
 ok('dream 空 template 仍走内置原版', buildDreamPrompt({ notes: dreamNotes }).includes('【这次要做什么】'));
 
-// 内置原版可被完整还原（面板"查看默认/还原默认"依赖这一点）
-// 注意：builtin 里 {MAX_CHARS} 不出现——原版把字数直接写进句子（"不超过 600 字"），
-// 这是 builtin 与用户模板的合理差异；快照只需要带 {TRANSCRIPT}/{EXTRA} 两个占位符。
-const builtinSnapshot = buildStagePrompt({ transcript: '{TRANSCRIPT}', maxChars: DEFAULT_SETTINGS.maxStageChars, extra: '{EXTRA}' });
-ok('内置原版快照带 TRANSCRIPT/EXTRA 占位符', builtinSnapshot.includes('{TRANSCRIPT}') && builtinSnapshot.includes('{EXTRA}'));
-ok('内置原版快照能通过自己的校验', missingPromptPlaceholders('stage', builtinSnapshot).length === 0);
-const dreamSnapshot = buildDreamPrompt({ maxChars: DEFAULT_SETTINGS.maxProfileChars, extra: '{EXTRA}' });
+// 内置原版可被完整还原（面板"查看默认/还原默认"依赖这一点）——用 core 出的同一份快照。
+// 回归：0.18.0 的"查看默认 → 直接保存"被校验拦下（面板曾自切 dream 数据段，丢了必填占位符）。
+// 快照必须原样通过自己的校验，否则面板一键路径就是坏的。
+const { stage: builtinSnapshot, dream: dreamSnapshot } = builtinPromptTemplates();
+const stageSnapshotMissing = missingPromptPlaceholders('stage', builtinSnapshot);
+eq('内置原版 stage 快照能通过自己的校验', stageSnapshotMissing.length, 0);
+ok('内置原版 stage 快照带 TRANSCRIPT/EXTRA 占位符', builtinSnapshot.includes('{TRANSCRIPT}') && builtinSnapshot.includes('{EXTRA}'));
+const dreamSnapshotMissing = missingPromptPlaceholders('dream', dreamSnapshot);
+eq('内置原版 dream 快照能通过自己的校验', dreamSnapshotMissing.length, 0);
+ok('dream 快照带全部必填占位符', ['{NOTES}', '{EXCERPTS}', '{DASHBOARD}'].every((token) => dreamSnapshot.includes(token)));
 ok('内置原版 dream 快照带两个分段标记', /^\s*#{1,3}\s*CORRECTIONS\s*$/im.test(dreamSnapshot) && /^\s*#{1,3}\s*DASHBOARD\s*$/im.test(dreamSnapshot));
+// 快照是"可运行的模板"：替换占位符后应与 builtin 输出等价（数据段即占位符位置）
+const dreamRoundTrip = applyPromptTemplate(dreamSnapshot, {
+    NOTES: 'n1-0 占位',
+    EXCERPTS: '第1-20楼 片段',
+    DASHBOARD: '当前目标：测试',
+    MAX_CHARS: String(DEFAULT_SETTINGS.maxProfileChars),
+    EXTRA: '',
+});
+ok('dream 快照替换后含注入的数据', dreamRoundTrip.includes('n1-0 占位') && dreamRoundTrip.includes('第1-20楼 片段') && dreamRoundTrip.includes('当前目标：测试'));
+ok('dream 快照替换后无占位符残留', !['{NOTES}', '{EXCERPTS}', '{DASHBOARD}', '{MAX_CHARS}'].some((token) => dreamRoundTrip.includes(token)));
 
 const dreamRaw = [
     '## CORRECTIONS',

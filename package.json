@@ -1,6 +1,6 @@
 {
     "name": "st-memory-layers",
-    "version": "0.18.0",
+    "version": "0.18.1",
     "private": true,
     "description": "SillyTavern 四层记忆扩展（阶段总结写入聊天变量）",
     "type": "module",
