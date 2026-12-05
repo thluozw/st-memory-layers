@@ -24,6 +24,57 @@ export function isUiNotice(message) {
 }
 
 /**
+ * 自定义提示词模板（用户可改）的占位符清单。
+ *
+ * required 是**保存时必须存在**的——缺了提示词就注入不了数据；
+ * optional 只是文档性质（面板提示与内置原版快照会用），不强制。
+ * @type {{stage: {required: string[], optional: string[]}, dream: {required: string[], optional: string[]}}}
+ */
+export const PROMPT_PLACEHOLDERS = Object.freeze({
+    stage: Object.freeze({ required: Object.freeze(['TRANSCRIPT']), optional: Object.freeze(['MAX_CHARS', 'EXTRA']) }),
+    dream: Object.freeze({
+        required: Object.freeze(['NOTES', 'EXCERPTS', 'DASHBOARD']),
+        optional: Object.freeze(['MAX_CHARS', 'EXTRA']),
+    }),
+});
+
+/**
+ * 用户模板缺哪个必填占位符（返回空数组 = 通过）。
+ * dream 模板额外强制两个解析标记：parseDreamOutput 依赖 `## CORRECTIONS` / `## DASHBOARD`
+ * 分段，缺了整条 dreaming 链路就瘫——所以保存前拦下，不等人踩坑。
+ * @param {'stage'|'dream'} kind
+ * @param {string} template
+ * @returns {string[]} 缺失项的人话清单
+ */
+export function missingPromptPlaceholders(kind, template) {
+    const text = String(template ?? '');
+    const missing = PROMPT_PLACEHOLDERS[kind].required.filter((name) => !text.includes(`{${name}}`));
+    if (kind === 'dream') {
+        if (!/^\s*#{1,3}\s*CORRECTIONS\s*$/im.test(text)) missing.push('## CORRECTIONS（分段标记）');
+        if (!/^\s*#{1,3}\s*DASHBOARD\s*$/im.test(text)) missing.push('## DASHBOARD（分段标记）');
+    }
+    return missing;
+}
+
+/**
+ * 按模板填占位符。模板为空 = 用内置原版（builtin 函数自己拼）。
+ * 占位符只做**字面替换**，不解析花括号表达式；值里的 `{` 不回填、不转义——
+ * 模板是给模型读的中文说明，值是聊天原文，互相污染的代价远小于转义出错。
+ * @param {string} template 用户模板（空串/纯空白 = 未自定义）
+ * @param {Record<string,string>} values 占位符 → 值
+ * @returns {string|null} null = 模板未自定义，调用方走 builtin
+ */
+export function applyPromptTemplate(template, values) {
+    const text = String(template ?? '');
+    if (!text.trim()) return null;
+    let out = text;
+    for (const [name, value] of Object.entries(values)) {
+        out = out.split(`{${name}}`).join(String(value ?? ''));
+    }
+    return out;
+}
+
+/**
  * 从聊天数组里取一段，压成「名字: 内容」的纯文本。
  * 每楼按比例截断，保证整段都被覆盖到（而不是只看到开头几条）。
  * @param {Array<{name?:string, is_user?:boolean, is_system?:boolean, mes?:string, extra?:object}>} chat
@@ -61,12 +112,21 @@ export function buildTranscript(chat, from, to, maxChars) {
  * 依据 Anthropic《The components of agent memory》：L2 应该是 memory notes（显著观察），
  * 而不是 compaction（压缩叙述）。所以这里讲清"这段记忆用来干什么"，
  * 而不是堆"只写 / 不写 / 不许换行"这类硬规则——文章实测硬规则会伤强模型。
- * @param {{transcript:string, maxChars:number, extra?:string}} input
+ * @param {{transcript:string, maxChars:number, extra?:string, template?:string}} input
+ *   `template` 是用户自定义模板（空 = 用内置原版）；占位符见 PROMPT_PLACEHOLDERS.stage
  * @returns {string}
  */
-export function buildStagePrompt({ transcript, maxChars, extra = '' }) {
+export function buildStagePrompt({ transcript, maxChars, extra = '', template = '' }) {
     const limit = Math.max(80, Math.trunc(Number(maxChars) || 600));
     const extraLine = String(extra || '').trim();
+    if (String(template || '').trim()) {
+        const filled = applyPromptTemplate(template, {
+            TRANSCRIPT: String(transcript || ''),
+            MAX_CHARS: String(limit),
+            EXTRA: extraLine,
+        });
+        if (filled !== null) return filled;
+    }
     return [
         '【这段记忆用来做什么】',
         '几十楼之后接着往下写时，靠它想起「当时定过什么、答应过谁、什么还没解决」。',
@@ -372,6 +432,7 @@ export function buildDreamPrompt({
     dashboard = '',
     maxChars = 600,
     extra = '',
+    template = '',
 } = {}) {
     const limit = Math.max(120, Math.trunc(Number(maxChars) || 600));
     const extraLine = String(extra || '').trim();
@@ -383,6 +444,17 @@ export function buildDreamPrompt({
         .map((item) => `【第${Math.trunc(Number(item.from) || 0) + 1}-${Math.trunc(Number(item.to) || 0) + 1}楼】${String(item.text).trim()}`)
         .join('\n');
     const dashText = Array.isArray(dashboard) ? dashboard.join('\n') : String(dashboard || '');
+
+    if (String(template || '').trim()) {
+        const filled = applyPromptTemplate(template, {
+            NOTES: noteLines || '（空）',
+            EXCERPTS: excerptLines || '（无）',
+            DASHBOARD: dashText.trim() || '（空）',
+            MAX_CHARS: String(limit),
+            EXTRA: extraLine,
+        });
+        if (filled !== null) return filled;
+    }
 
     return [
         '【这次要做什么】',

@@ -56,7 +56,7 @@ import {
     sliceNotesByBudget,
     sortByFloor,
 } from '../core/layers.js';
-import { buildDreamPrompt, buildProfilePrompt, buildStagePrompt, buildTranscript, cleanSummary, fitProfileSections, formatNoteForDream, formatNoteLine, isUiNotice, normalizeNoteKind, parseDreamOutput, parseNoteWho, parseNotes, parseProfileSections, parseStageSummary, pickQueryText } from '../core/prompt.js';
+import { buildDreamPrompt, buildProfilePrompt, buildStagePrompt, buildTranscript, cleanSummary, fitProfileSections, formatNoteForDream, formatNoteLine, isUiNotice, missingPromptPlaceholders, normalizeNoteKind, parseDreamOutput, parseNoteWho, parseNotes, parseProfileSections, parseStageSummary, pickQueryText, applyPromptTemplate } from '../core/prompt.js';
 import {
     annotate,
     baseStability,
@@ -353,7 +353,7 @@ eq('meta 空值兜底', normalizeMeta(null).cursor, 0);
 ok(
     '默认设置每项都能被区间覆盖',
     Object.keys(DEFAULT_SETTINGS).every((key) =>
-        LIMITS[key] || FLOAT_LIMITS[key] || ['enabled', 'autoRun', 'catchUp', 'hideSummarized', 'extraInstruction'].includes(key)),
+        LIMITS[key] || FLOAT_LIMITS[key] || ['enabled', 'autoRun', 'catchUp', 'hideSummarized', 'extraInstruction', 'stagePromptTemplate', 'dreamPromptTemplate'].includes(key)),
 );
 ok(
     '整数默认值落在合法区间内',
@@ -925,6 +925,54 @@ ok('dreaming 提示词解释校对理由', dreamPrompt.includes('校对'));
 ok('dreaming 提示词给三种写法', dreamPrompt.includes('fix <id>') && dreamPrompt.includes('drop <id>') && dreamPrompt.includes('merge <id1>+<id2>'));
 ok('dreaming 提示词带仪表盘字数', dreamPrompt.includes('不超过 600 字'));
 ok('空笔记也给出占位', buildDreamPrompt({}).includes('（空）'));
+
+/* ---- 自定义提示词模板（0.18.0） ---- */
+
+// applyPromptTemplate：字面替换 + 空模板回落 builtin
+ok('空模板返回 null（走 builtin）', applyPromptTemplate('', { TRANSCRIPT: 'x' }) === null);
+ok('纯空白模板返回 null', applyPromptTemplate('  \n  ', { TRANSCRIPT: 'x' }) === null);
+const filledStage = applyPromptTemplate('上文：{TRANSCRIPT}\n上限 {MAX_CHARS} 字。{EXTRA}', { TRANSCRIPT: '甲: 早', MAX_CHARS: '600', EXTRA: '关注战斗' });
+ok('模板占位符被替换', filledStage.includes('甲: 早') && filledStage.includes('600') && filledStage.includes('关注战斗'));
+ok('模板不含多余占位符残留', !filledStage.includes('{TRANSCRIPT}') && !filledStage.includes('{MAX_CHARS}'));
+const filledPartial = applyPromptTemplate('只有 {TRANSCRIPT}，没有别的', { TRANSCRIPT: 'x', MAX_CHARS: '999', EXTRA: 'y' });
+ok('模板未引用的占位符不产生残留', !filledPartial.includes('999') && !filledPartial.includes('y'));
+ok('值为空字符串时占位符替换为空', !applyPromptTemplate('a{EXTRA}b', { EXTRA: '' }).includes('{EXTRA}'));
+ok('值里的花括号不会被二次解析', applyPromptTemplate('{TRANSCRIPT}', { TRANSCRIPT: '{EXTRA}' }) === '{EXTRA}');
+
+// missingPromptPlaceholders：必填占位符与 dreaming 分段标记
+eq('stage 模板缺 TRANSCRIPT 被拦', missingPromptPlaceholders('stage', '没有占位符').length, 1);
+eq('stage 模板齐全通过', missingPromptPlaceholders('stage', '有 {TRANSCRIPT} 就行').length, 0);
+eq('dream 模板缺数据占位符被拦', missingPromptPlaceholders('dream', '{NOTES} {EXCERPTS} {DASHBOARD}\n## CORRECTIONS\n## DASHBOARD').length, 0);
+ok('dream 分段标记必须独占一行才通过', missingPromptPlaceholders('dream', '{NOTES} {EXCERPTS} {DASHBOARD} ## CORRECTIONS\n## DASHBOARD').some((item) => item.includes('CORRECTIONS')));
+const dreamMissing = missingPromptPlaceholders('dream', '{NOTES}');
+ok('dream 缺项报出占位符与两个标记', dreamMissing.length >= 4 && dreamMissing.some((item) => item.includes('EXCERPTS')) && dreamMissing.some((item) => item.includes('DASHBOARD')) && dreamMissing.some((item) => item.includes('CORRECTIONS')), dreamMissing.join('；'));
+ok('dream 缺 CORRECTIONS 标记被拦', missingPromptPlaceholders('dream', '{NOTES} {EXCERPTS} {DASHBOARD} ## DASHBOARD').some((item) => item.includes('CORRECTIONS')));
+ok('dream 缺 DASHBOARD 标记被拦', missingPromptPlaceholders('dream', '{NOTES} {EXCERPTS} {DASHBOARD} ## CORRECTIONS').some((item) => item.includes('DASHBOARD')));
+
+// buildStagePrompt / buildDreamPrompt 接受 template 且原版路径不受影响
+const viaTemplate = buildStagePrompt({ transcript: '甲: 早', maxChars: 600, extra: '', template: '自定提示词。原文：{TRANSCRIPT}，上限 {MAX_CHARS}' });
+ok('stage 走自定义模板', viaTemplate.startsWith('自定提示词') && viaTemplate.includes('甲: 早') && viaTemplate.includes('600'));
+ok('自定义模板不含内置原版字样', !viaTemplate.includes('【这段记忆用来做什么】'));
+ok('空 template 仍走内置原版', buildStagePrompt({ transcript: 'x', maxChars: 600, template: '' }).includes('【这段记忆用来做什么】'));
+const dreamViaTemplate = buildDreamPrompt({
+    notes: dreamNotes,
+    transcriptExcerpts: [{ from: 0, to: 19, text: '王威：下午我陪你去。' }],
+    dashboard: '当前目标：办卡',
+    maxChars: 600,
+    template: '笔记：{NOTES}\n原文：{EXCERPTS}\n状态：{DASHBOARD}\n上限 {MAX_CHARS}\n## CORRECTIONS\n## DASHBOARD',
+});
+ok('dream 走自定义模板', dreamViaTemplate.startsWith('笔记：') && dreamViaTemplate.includes('n1-0') && dreamViaTemplate.includes('第1-20楼') && dreamViaTemplate.includes('当前目标：办卡'));
+ok('dream 自定义模板原样保留两个标记', dreamViaTemplate.includes('## CORRECTIONS') && dreamViaTemplate.includes('## DASHBOARD'));
+ok('dream 空 template 仍走内置原版', buildDreamPrompt({ notes: dreamNotes }).includes('【这次要做什么】'));
+
+// 内置原版可被完整还原（面板"查看默认/还原默认"依赖这一点）
+// 注意：builtin 里 {MAX_CHARS} 不出现——原版把字数直接写进句子（"不超过 600 字"），
+// 这是 builtin 与用户模板的合理差异；快照只需要带 {TRANSCRIPT}/{EXTRA} 两个占位符。
+const builtinSnapshot = buildStagePrompt({ transcript: '{TRANSCRIPT}', maxChars: DEFAULT_SETTINGS.maxStageChars, extra: '{EXTRA}' });
+ok('内置原版快照带 TRANSCRIPT/EXTRA 占位符', builtinSnapshot.includes('{TRANSCRIPT}') && builtinSnapshot.includes('{EXTRA}'));
+ok('内置原版快照能通过自己的校验', missingPromptPlaceholders('stage', builtinSnapshot).length === 0);
+const dreamSnapshot = buildDreamPrompt({ maxChars: DEFAULT_SETTINGS.maxProfileChars, extra: '{EXTRA}' });
+ok('内置原版 dream 快照带两个分段标记', /^\s*#{1,3}\s*CORRECTIONS\s*$/im.test(dreamSnapshot) && /^\s*#{1,3}\s*DASHBOARD\s*$/im.test(dreamSnapshot));
 
 const dreamRaw = [
     '## CORRECTIONS',

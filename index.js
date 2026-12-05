@@ -113,6 +113,7 @@ import {
     parseProfileSections,
     parseStageSummary,
     pickQueryText,
+    missingPromptPlaceholders,
 } from './core/prompt.js';
 import { annotate, byRetrievability, elapsed, isAnchor, purgeForgotten, rankForInjection, recall, retrievability, stabilityOf } from './core/salience.js';
 import { bindChat, clearMemory, hasChat, readHiddenFloors, readMemory, readNotes, writeHiddenFloors, writeMemory, writeNotes } from './core/store.js';
@@ -671,6 +672,7 @@ async function summarizeOnce({ from, to }) {
         transcript,
         maxChars: num('maxStageChars'),
         extra: settings().extraInstruction,
+        template: settings().stagePromptTemplate,
     });
     const raw = await withRetry(() => runSummaryPrompt(prompt));
 
@@ -740,6 +742,7 @@ async function dreamOnce({ memory, pending }) {
         dashboard: dashboardText,
         maxChars: num('maxProfileChars'),
         extra: settings().extraInstruction,
+        template: settings().dreamPromptTemplate,
     });
     const raw = await withRetry(() => runSummaryPrompt(prompt));
     if (disposed || chatIdentity() !== identity) return false;
@@ -1550,6 +1553,35 @@ function buildPanel() {
             <div id="stmem-api-slot"></div>
 
             <details class="stmem-subsection">
+                <summary class="stmem-subsection-title">提示词模板 <span class="stmem-subsection-hint">自定义发给模型的指令；留空 = 用内置原版</span></summary>
+                <div class="stmem-subsection-body">
+                    <div class="stmem-prompt-block">
+                        <label class="stmem-prompt-label" title="每次提炼笔记时发给模型的指令。必含 {TRANSCRIPT}；可选 {MAX_CHARS}、{EXTRA}">
+                            <span>笔记提炼（每次总结）</span>
+                            <textarea id="stmem-stage-prompt" class="text_pole stmem-prompt-input" rows="10" placeholder="留空 = 用内置原版。占位符：{TRANSCRIPT} 必填，{MAX_CHARS}、{EXTRA} 可选"></textarea>
+                        </label>
+                        <div class="stmem-prompt-error" id="stmem-stage-prompt-error" hidden></div>
+                    </div>
+                    <div class="stmem-prompt-block">
+                        <label class="stmem-prompt-label" title="离线整理（dreaming）的指令。必含 {NOTES}、{EXCERPTS}、{DASHBOARD} 与 ## CORRECTIONS / ## DASHBOARD 两个分段标记">
+                            <span>离线整理（校对 + 重写当前状态）</span>
+                            <textarea id="stmem-dream-prompt" class="text_pole stmem-prompt-input" rows="12" placeholder="留空 = 用内置原版。占位符：{NOTES}、{EXCERPTS}、{DASHBOARD} 必填，且必须含 ## CORRECTIONS 与 ## DASHBOARD 两个标记"></textarea>
+                        </label>
+                        <div class="stmem-prompt-error" id="stmem-dream-prompt-error" hidden></div>
+                    </div>
+                    <div class="stmem-prompt-actions">
+                        <div id="stmem-prompt-save" class="menu_button" title="保存两份模板（会先校验占位符与分段标记）">保存模板</div>
+                        <div id="stmem-prompt-reset" class="menu_button" title="清空两份自定义模板，回到内置原版（内置版不会丢）">还原默认</div>
+                        <div id="stmem-prompt-default" class="menu_button" title="把内置原版填进输入框（不保存，只用于抄改）">查看默认</div>
+                    </div>
+                    <small class="stmem-hint">
+                        占位符会被替换成实际内容：{TRANSCRIPT}=对话原文，{NOTES}=现有笔记，{EXCERPTS}=原文片段，{DASHBOARD}=当前状态，{MAX_CHARS}=字数上限，{EXTRA}=下方「额外要求」。
+                        离线整理模板必须保留 <code>## CORRECTIONS</code> 和 <code>## DASHBOARD</code> 两行分段标记，否则模型输出无法解析。
+                    </small>
+                </div>
+            </details>
+
+            <details class="stmem-subsection">
                 <summary class="stmem-subsection-title">额外要求 <span class="stmem-subsection-hint">追加到摘要提示词</span></summary>
                 <div class="stmem-subsection-body">
                     <textarea id="stmem-extra" class="text_pole" rows="3" placeholder="例如：重点关注战斗细节与物品得失"></textarea>
@@ -1632,6 +1664,71 @@ function buildPanel() {
     extra.addEventListener('change', () => {
         store.extraInstruction = extra.value;
         persistSettings();
+    });
+
+    /* ---- 提示词模板（用户可改，留空 = 内置原版） ---- */
+
+    const stagePromptInput = wrapper.querySelector('#stmem-stage-prompt');
+    const dreamPromptInput = wrapper.querySelector('#stmem-dream-prompt');
+    const stagePromptError = wrapper.querySelector('#stmem-stage-prompt-error');
+    const dreamPromptError = wrapper.querySelector('#stmem-dream-prompt-error');
+
+    /** 显示/隐藏某个模板输入框下方的错误行 */
+    function showPromptError(el, messages) {
+        if (!el) return;
+        el.hidden = !messages.length;
+        el.textContent = messages.join('；');
+    }
+
+    // 内置原版只读快照：空数据跑一遍 builtin 即得。
+    // 用占位符当 extra 传入，这样原版里就带着 {MAX_CHARS}/{EXTRA} 字样，抄改时看得见注入点。
+    // 原版正文只取指令部分（【现有当前状态】之前），数据段不进模板。
+    const builtinStage = buildStagePrompt({
+        transcript: '{TRANSCRIPT}',
+        maxChars: num('maxStageChars'),
+        extra: '{EXTRA}',
+    });
+    const builtinDream = buildDreamPrompt({ maxChars: num('maxProfileChars'), extra: '{EXTRA}' })
+        .split('【现有当前状态】')[0];
+
+    // 打开面板时回填当前值
+    stagePromptInput.value = String(settings().stagePromptTemplate || '');
+    dreamPromptInput.value = String(settings().dreamPromptTemplate || '');
+
+    wrapper.querySelector('#stmem-prompt-save').addEventListener('click', () => {
+        const stageValue = stagePromptInput.value;
+        const dreamValue = dreamPromptInput.value;
+        const stageMissing = stageValue.trim() ? missingPromptPlaceholders('stage', stageValue) : [];
+        const dreamMissing = dreamValue.trim() ? missingPromptPlaceholders('dream', dreamValue) : [];
+        showPromptError(stagePromptError, stageMissing.map((item) => `缺少 ${item}`));
+        showPromptError(dreamPromptError, dreamMissing.map((item) => `缺少 ${item}`));
+        if (stageMissing.length || dreamMissing.length) {
+            toast('warning', '模板校验未通过，缺的占位符/标记已标在输入框下方');
+            return;
+        }
+        settings().stagePromptTemplate = stageValue.trim();
+        settings().dreamPromptTemplate = dreamValue.trim();
+        persistSettings();
+        toast('success', '提示词模板已保存');
+    });
+
+    // 还原默认 = 清空自定义模板回到内置原版。内置版永远在 core/prompt.js 里，不会丢。
+    wrapper.querySelector('#stmem-prompt-reset').addEventListener('click', () => {
+        stagePromptInput.value = '';
+        dreamPromptInput.value = '';
+        showPromptError(stagePromptError, []);
+        showPromptError(dreamPromptError, []);
+        settings().stagePromptTemplate = '';
+        settings().dreamPromptTemplate = '';
+        persistSettings();
+        toast('success', '已还原为内置提示词');
+    });
+
+    // 查看默认 = 把内置原版填进输入框供抄改。不自动保存，用户改完点「保存模板」。
+    wrapper.querySelector('#stmem-prompt-default').addEventListener('click', () => {
+        stagePromptInput.value = builtinStage;
+        dreamPromptInput.value = builtinDream;
+        toast('info', '已填入内置原版（未保存，改完请点「保存模板」）');
     });
 
     wrapper.querySelector('#stmem-run').addEventListener('click', () => {

@@ -95,6 +95,49 @@
     line-height: 1.5;
 }
 
+/* 提示词模板编辑区 */
+
+#stmem-drawer .stmem-prompt-block {
+    margin-bottom: 12px;
+}
+
+#stmem-drawer .stmem-prompt-label {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-size: 0.85em;
+}
+
+#stmem-drawer .stmem-prompt-input {
+    width: 100%;
+    font-family: var(--monoFontFamily);
+    font-size: 0.85em;
+    line-height: 1.5;
+    resize: vertical;
+    white-space: pre-wrap;
+}
+
+#stmem-drawer .stmem-prompt-error {
+    margin-top: 4px;
+    padding: 4px 8px;
+    border-radius: 4px;
+    background: var(--warningsBackColor, rgba(255, 80, 80, 0.15));
+    color: var(--warningColor, #ff6b6b);
+    font-size: 0.82em;
+    white-space: pre-wrap;
+}
+
+#stmem-drawer .stmem-prompt-actions {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-bottom: 8px;
+}
+
+#stmem-drawer .stmem-prompt-actions .menu_button {
+    white-space: nowrap;
+}
+
 /* 记忆笔记清单（L2 逐条索引） */
 
 #stmem-drawer .stmem-notes {

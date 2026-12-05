@@ -160,6 +160,18 @@ export const DEFAULT_SETTINGS = Object.freeze({
     hideSummarized: false,
     /** 追加给模型的额外要求（可留空） */
     extraInstruction: '',
+    /**
+     * 自定义「笔记提炼」提示词模板（空 = 用内置原版）。
+     * 必含占位符 {TRANSCRIPT}；可选 {MAX_CHARS} / {EXTRA}。
+     * 校验见 core/prompt.js 的 missingPromptPlaceholders。
+     */
+    stagePromptTemplate: '',
+    /**
+     * 自定义「离线整理」提示词模板（空 = 用内置原版）。
+     * 必含 {NOTES} / {EXCERPTS} / {DASHBOARD} 与 `## CORRECTIONS`、`## DASHBOARD` 两个分段标记
+     * （后者是 parseDreamOutput 的解析依据，缺了 dreaming 会瘫）。
+     */
+    dreamPromptTemplate: '',
 });
 
 /** 各整数项的合法区间，UI 与读取时都会夹紧。 */
